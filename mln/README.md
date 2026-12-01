@@ -1,4 +1,4 @@
-# Multilayers networks studies with MuxVizPy
+# Multilayer network analysis with MuxVizPy
 
 **MuxVizPy** is a Python package for multilayer and multiplex network analysis, inspired by the original [MuxViz](http://muxviz.net/) software.
 It provides tools to compute centralities, structural descriptors, mesoscale properties, percolation, and versatile visualizations—backed by [`graph-tool`](https://graph-tool.skewed.de/) and the scientific Python ecosystem.
@@ -52,21 +52,161 @@ uv pip install -e ".[torch]"
 
 ---
 
-## Basic Usage
+## MLN workflow and script examples
 
-Goal: clustering the 285 samples/patients based on the 423 genes.
+Run the commands below from the repository root. Paths in the examples are
+relative to that directory. The supplied datasets include RNA, DNA
+methylation, RPPA, and pathway-network CSV files; replace them with your own
+gene-by-sample matrices and pathway edge list as needed.
 
-Starting from 2 different files (DNA methylation and RNA expression) different pipelines can be easily executed to find out the best clustering.
+### Build multiplex networks
 
-### Clustering directly on each input matrix alone
+The generalized builder accepts two or three named layers. Each `--layer`
+argument is written as `NAME=CSV_PATH`; all layer matrices must share sample
+IDs and use genes as rows. The pathway CSV must have `from` and `to` columns.
 
-input: data/
+Two-layer example:
 
-### Clustering on pagerank results run on a single input matrix, for both matrices
+```bash
+python mln/build_multiplex_networks.py \
+  --layer RNA=mln/data/RNAprof_logTPM_minmax.csv \
+  --layer DNA_methylation=mln/data/DNAmethyl_minmax.csv \
+  --pathway_path mln/data/networks/PathwayInCancer.csv \
+  --omega 1.5 --agg_func median \
+  --output_dir output/pathway_in_cancer/multiplex_networks
+```
 
-input (secondario): output/pagerank/DNA
-input (secondario): output/pagerank/RNA
+Three-layer example (RNA, DNA methylation, and RPPA):
 
-### Clustering on pagerank run on the multiplex network with 2 layers
+```bash
+python mln/build_multiplex_networks.py \
+  --layer RNA=mln/data/RNAprof_logTPM_minmax.csv \
+  --layer DNA_methylation=mln/data/DNAmethyl_minmax.csv \
+  --layer RPPA=mln/data/new/RPPAscaled_TCGA_COAD.csv \
+  --pathway_path mln/data/networks/PathwayInCancer.csv \
+  --omega 1.5 --agg_func median \
+  --output_dir output/pathway_in_cancer/multiplex_networks_3layer
+```
 
-input (secondario): output/pagerank/mln
+For compatibility with existing two-layer commands and pipeline configs, the
+builder also accepts `--rna_path FILE --methyl_path FILE` in place of the two
+`--layer` arguments. `build_multiplex_networks_RNA_DNA.py` is the retained
+RNA/DNA-specific version and can be run directly with:
+
+```bash
+python mln/build_multiplex_networks_RNA_DNA.py \
+  --rna_path mln/data/RNAprof_logTPM_minmax.csv \
+  --methyl_path mln/data/DNAmethyl_minmax.csv \
+  --pathway_path mln/data/networks/PathwayInCancer.csv \
+  --omega 1.5 --agg_func median \
+  --output_dir output/pathway_in_cancer/multiplex_networks
+```
+
+### Compute multilayer PageRank
+
+Point PageRank at the root containing the generated patient network folders:
+
+```bash
+python mln/run_pagerank.py \
+  --input-dir output/pathway_in_cancer/multiplex_networks_3layer \
+  --output-dir output/pathway_in_cancer/pagerank/MLN_3layer \
+  --alpha 0.90 --tol 1e-10 --max-iter 5000
+```
+
+For PageRank on one molecular matrix and a pathway network, use the
+single-layer script instead:
+
+```bash
+python mln/run_pagerank_single.py \
+  --input-path mln/data/RNAprof_logTPM_minmax.csv \
+  --pathway-path mln/data/networks/PathwayInCancer.csv \
+  --output-dir output/pathway_in_cancer/pagerank/RNA
+```
+
+### Run clustering
+
+Cluster directly on an original gene-by-sample matrix:
+
+```bash
+python mln/run_clustering.py \
+  --input-path mln/data/RNAprof_logTPM_minmax.csv \
+  --input-type original \
+  --output-dir output/pathway_in_cancer/clustering/RNA_original \
+  --clinical-file mln/data/Clinical_features.csv
+```
+
+Cluster on multilayer PageRank output (the default input type is `pagerank`):
+
+```bash
+python mln/run_clustering.py \
+  --input-path output/pathway_in_cancer/pagerank/MLN_3layer \
+  --input-type pagerank \
+  --output-dir output/pathway_in_cancer/clustering/MLN_3layer \
+  --clinical-file mln/data/Clinical_features.csv \
+  --k-min 2 --k-max 5 --distances euclidean cosine correlation
+```
+
+To prepare pathway-node matrices before clustering an original matrix, run:
+
+```bash
+python mln/prepare_pathway_matrices.py \
+  --pathway-path mln/data/networks/PathwayInCancer.csv \
+  --dna-path mln/data/DNAmethyl_minmax.csv \
+  --rna-path mln/data/RNAprof_logTPM_minmax.csv \
+  --output-dir output/pathway_in_cancer/processed
+```
+
+### Run the configured pipeline
+
+`run_pipeline.py` reads one of the YAML files in `mln/configs/` and runs the
+enabled stages. Its current network-construction step uses the legacy RNA/DNA
+inputs; use the direct builder command above for a three-layer network.
+
+```bash
+python mln/run_pipeline.py --config mln/configs/clustering_MLN_STRING_net_pagerank.yaml
+```
+
+Skip stages or run clustering alone with:
+
+```bash
+python mln/run_pipeline.py --config mln/configs/clustering_MLN_pagerank.yaml --skip-network --skip-pagerank
+python mln/run_pipeline.py --config mln/configs/clustering_RNA_original.yaml --only-clustering
+```
+
+### Plot and inspect results
+
+Plot metrics from all `ALL_clustering_metrics.csv` files below a result root:
+
+```bash
+python mln/plot_metrics.py output/pathway_in_cancer
+```
+
+Plot a specific clustering result (the selected assignment and its saved PCA,
+UMAP, and t-SNE coordinate files must be present):
+
+```bash
+python mln/plot_clusterings.py \
+  --base-dir output/pathway_in_cancer/clustering/MLN_3layer \
+  --clusterings euclidean,hierarchical,3 cosine,hierarchical,2 cosine,louvain,none
+```
+
+`plot_selected_clusterings.py` runs multiple plotting selections defined in
+its `PLOTS` list. Edit the listed result directories and clusterings, then run:
+
+```bash
+python mln/plot_selected_clusterings.py
+```
+
+The following visualization scripts use paths or settings configured inside
+the file, so edit their constants before running them on a different result:
+
+```bash
+python mln/visualize_for_k.py   # silhouette score vs. k
+python mln/true_labels.py       # embeddings colored by Normal/CMS labels
+python mln/visualize_graphs.py  # one patient's multiplex graph layer
+```
+
+`clustering_metrics.py` contains metric and stability functions imported by
+`run_clustering.py`; it is a library module rather than a standalone command.
+Use `--help` on command-line scripts to see their available options, for
+example `python mln/run_clustering.py --help`.
