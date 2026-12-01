@@ -24,7 +24,7 @@ pagerank:
 
 clustering:
   k_min: 2
-  k_max: 6
+  k_max: 25
   distances:
     - euclidean
     - cosine
