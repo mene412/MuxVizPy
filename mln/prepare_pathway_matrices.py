@@ -1,3 +1,11 @@
+"""Convert gene-by-sample molecular data to pathway-node feature matrices.
+
+Each pathway endpoint becomes one output feature. Simple nodes use their
+matching gene's measurements; comma-separated complex nodes aggregate the
+measurements of their component genes. The command-line workflow prepares both
+DNA methylation and RNA expression matrices and writes samples-by-nodes CSVs.
+"""
+
 from pathlib import Path
 from typing import List
 import argparse
@@ -7,12 +15,15 @@ import pandas as pd
 
 
 def extract_pathway_nodes(pathway_df: pd.DataFrame) -> List[str]:
-    """
-    Extract the unique network nodes from the pathway.
+    """Return the sorted unique nodes used by the pathway edge list.
 
-    Nodes can be:
-    - single genes, e.g. RB1
-    - complex nodes, e.g. CASP9,APPL1
+    Complex names such as ``CASP9,APPL1`` remain a single pathway node.
+
+    Args:
+        pathway_df: DataFrame with ``from`` and ``to`` endpoint columns.
+
+    Returns:
+        Sorted list of distinct non-missing endpoint names.
     """
     nodes = set(pathway_df["from"].dropna().unique()).union(
         set(pathway_df["to"].dropna().unique())
@@ -26,18 +37,19 @@ def aggregate_complex_value(
     patient_col: pd.Series,
     agg_func: str = "mean",
 ) -> float:
-    """
-    Aggregate the molecular values of the genes contained in a
-    complex node.
+    """Combine the available component-gene values for one complex node.
 
-    Example:
-        CASP9,APPL1
+    For example, ``CASP9,APPL1`` uses the mean or median of those genes' values
+    in the selected sample. Component genes absent from the sample series are
+    ignored; if none are present, the result is zero.
 
-    becomes:
+    Args:
+        complex_node: Comma-separated component genes, or a single gene name.
+        patient_col: One sample's molecular values indexed by gene name.
+        agg_func: ``mean`` or ``median`` aggregation method.
 
-        mean(CASP9, APPL1)
-
-    Only genes present in the molecular matrix are used.
+    Returns:
+        Aggregated floating-point value for the pathway node.
     """
     genes = [g.strip() for g in complex_node.split(",")]
 
@@ -62,13 +74,19 @@ def build_pathway_node_matrix(
     pathway_nodes: List[str],
     agg_func: str = "mean",
 ) -> pd.DataFrame:
-    """
-    Convert a gene x sample molecular matrix into a
-    network-node x sample matrix.
+    """Convert a gene-by-sample matrix to a pathway-node-by-sample matrix.
 
-    Each pathway node is represented by:
-    - its molecular value if it is a single gene
-    - the aggregated value of its component genes if it is a complex
+    Simple pathway nodes copy the matching gene row, or receive zero if that
+    gene is absent. Complex nodes are aggregated separately for each sample
+    using :func:`aggregate_complex_value`.
+
+    Args:
+        molecular_matrix: DataFrame with genes as rows and samples as columns.
+        pathway_nodes: Node names to include in the result.
+        agg_func: Aggregation method for component genes in complex nodes.
+
+    Returns:
+        DataFrame with pathway nodes as rows and samples as columns.
     """
     molecular_matrix = molecular_matrix.copy()
 
@@ -114,8 +132,21 @@ def prepare_matrix(
     output_path: Path,
     agg_func: str = "mean",
 ) -> None:
-    """
-    Prepare one molecular matrix using the pathway network nodes.
+    """Prepare and save one sample-by-pathway-node feature matrix.
+
+    The molecular CSV must have genes as rows and samples as columns. The
+    pathway CSV supplies ``from`` and ``to`` node names. Missing output values
+    are imputed using each pathway node's median across samples, with zero used
+    for nodes whose values are all missing.
+
+    Args:
+        molecular_path: Input gene-by-sample molecular CSV.
+        pathway_path: Pathway edge-list CSV.
+        output_path: Destination CSV path; parent directories are created.
+        agg_func: Aggregation method for complex nodes (``mean`` or ``median``).
+
+    Raises:
+        ValueError: If prepared values contain NaN or infinity after imputation.
     """
 
     print(f"\nLoading molecular matrix: {molecular_path}")
@@ -195,6 +226,11 @@ def prepare_matrix(
 
 
 def main():
+    """Parse file locations and prepare the configured DNA and RNA matrices.
+
+    Each output is written as a samples-by-pathway-nodes CSV under
+    ``--output-dir``.
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Prepare DNA and RNA matrices using nodes from a pathway CSV. "

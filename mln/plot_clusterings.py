@@ -1,3 +1,11 @@
+"""Create comparison figures for selected clustering results.
+
+The script reads cluster assignments, saved PCA/UMAP/t-SNE coordinates,
+clinical metadata, and clustering metrics. For each requested result it writes
+a figure comparing cluster labels with tumor/normal groups and, when available,
+a separate tumor-only figure comparing clusters with CMS labels.
+"""
+
 from pathlib import Path
 import argparse
 import re
@@ -21,6 +29,15 @@ sns.set_theme(style="whitegrid", context="notebook")
 # ---------------------------------------------------------------------
 
 def load_data(metadata_file, metrics_file):
+    """Read the sample metadata and clustering metrics CSV files.
+
+    Args:
+        metadata_file: Path to the CSV containing sample-level annotations.
+        metrics_file: Path to the CSV containing clustering evaluation rows.
+
+    Returns:
+        A pair of DataFrames: ``(metadata, metrics)``.
+    """
     metadata = pd.read_csv(metadata_file)
     metrics = pd.read_csv(metrics_file)
 
@@ -28,7 +45,25 @@ def load_data(metadata_file, metrics_file):
 
 
 def load_saved_embeddings(cluster_file):
-    """Load the PCA, UMAP, and t-SNE coordinates saved with assignments."""
+    """Load PCA, UMAP, and t-SNE coordinates paired with an assignments file.
+
+    The assignments filename must end in ``_assignments.csv``. The matching
+    coordinate CSVs are expected beside it, with a ``sample_id`` column and
+    the relevant two coordinate columns. Returned tables are indexed by
+    normalized sample ID and use the common dimension names ``Dimension 1``
+    and ``Dimension 2``.
+
+    Args:
+        cluster_file: Path to the selected cluster assignment CSV.
+
+    Returns:
+        A mapping from embedding name to its sample-indexed coordinate table.
+
+    Raises:
+        ValueError: If the assignment filename or coordinate columns are
+            invalid.
+        FileNotFoundError: If a matching coordinate file is missing.
+    """
 
     suffix = "_assignments"
     if not cluster_file.stem.endswith(suffix):
@@ -80,11 +115,21 @@ def load_saved_embeddings(cluster_file):
 # ---------------------------------------------------------------------
 
 def find_cluster_file(base_dir, distance, algorithm, k):
-    """
-    Search recursively for the assignment file matching a clustering.
+    """Find the assignment CSV matching a distance, algorithm, and cluster count.
 
-    Both filenames and directory names are checked because naming
-    conventions can differ between clustering algorithms.
+    The search prefers ``base_dir/all_samples`` when present, otherwise it
+    searches ``base_dir``. Both filenames and directory names are checked.
+    If multiple candidates remain ambiguous, the function prints them and
+    returns ``None`` rather than selecting one arbitrarily.
+
+    Args:
+        base_dir: Root directory containing clustering outputs.
+        distance: Distance name to match, such as ``cosine``.
+        algorithm: Clustering algorithm name to match.
+        k: Cluster count to match, or ``None`` for methods without a fixed k.
+
+    Returns:
+        The matching assignment path, or ``None`` if there is no unique match.
     """
 
     search_root = base_dir / "all_samples"
@@ -149,7 +194,22 @@ def find_cluster_file(base_dir, distance, algorithm, k):
 
 
 def load_cluster_labels(path):
-    """Load a sample-to-cluster assignment table."""
+    """Load and normalize sample IDs and cluster labels from an assignment CSV.
+
+    Common sample and cluster column names are recognized. If no recognized
+    name is present, the first column is treated as the sample ID and the
+    remaining column must be unambiguous.
+
+    Args:
+        path: Path to the assignment CSV.
+
+    Returns:
+        A DataFrame indexed by sample ID with one ``cluster`` column.
+
+    Raises:
+        ValueError: If the file is empty or its sample/cluster columns cannot
+            be identified.
+    """
 
     df = pd.read_csv(path)
 
@@ -218,7 +278,18 @@ def load_cluster_labels(path):
 # ---------------------------------------------------------------------
 
 def plot_panel(ax, embedding, labels, title, show_legend=False):
-    """Draw one embedding panel with categorical labels."""
+    """Draw one two-dimensional embedding, coloring samples by a label series.
+
+    Samples without a label are omitted. If no labeled samples remain, the
+    panel displays a short message instead of a scatter plot.
+
+    Args:
+        ax: Matplotlib axes on which to draw.
+        embedding: Coordinate DataFrame indexed by sample ID.
+        labels: Categorical labels indexed by sample ID.
+        title: Panel title.
+        show_legend: Whether to display the category legend.
+    """
 
     plot_df = embedding.copy()
     plot_df["label"] = labels.reindex(plot_df.index)
@@ -266,9 +337,13 @@ def plot_panel(ax, embedding, labels, title, show_legend=False):
 
 
 def metric_text(row):
-    """Format the clustering metrics for the figure title."""
+    """Format stability, silhouette, group ARI, and CMS ARI for a figure title.
+
+    Missing metric values are shown as ``NA``.
+    """
 
     def fmt(column):
+        """Format one numeric metric value to three decimals or ``NA``."""
         value = row.get(column, np.nan)
 
         if pd.isna(value):
@@ -292,7 +367,20 @@ def plot_clusters_and_group(
     row,
     output_path,
 ):
-    """Create a single 2-by-3 figure for clusters and Tumor/Normal."""
+    """Save a 2-by-3 comparison of clusters and tumor/normal groups.
+
+    Columns correspond to the available embeddings; the top row is colored by
+    cluster and the bottom row by clinical group. The clustering metrics are
+    included in the figure title. The figure is closed after saving.
+
+    Args:
+        embeddings: Mapping of embedding names to sample-indexed coordinates.
+        cluster_labels: Cluster labels indexed by sample ID.
+        group_labels: Clinical group labels indexed by sample ID.
+        method_name: Clustering name used in the title.
+        row: Metrics row whose values appear in the title.
+        output_path: Destination image path.
+    """
 
     fig, axes = plt.subplots(
         2,
@@ -344,7 +432,21 @@ def plot_cms(
     row,
     output_path,
 ):
-    """Plot tumor-only cluster assignments and CMS labels."""
+    """Save a tumor-only comparison of clusters and CMS labels.
+
+    Samples without CMS labels are excluded. If there are no CMS labels, a
+    message is printed and no figure is created. The figure is closed after
+    saving.
+
+    Args:
+        embeddings: Mapping of embedding names to sample-indexed coordinates.
+        cms_labels: CMS labels indexed by sample ID, with non-tumor samples
+            masked as missing.
+        cluster_labels: Cluster labels indexed by sample ID.
+        method_name: Clustering name used in the title.
+        row: Metrics row whose values appear in the title.
+        output_path: Destination image path.
+    """
 
     valid_cms = cms_labels.dropna().index
 
@@ -389,6 +491,16 @@ def plot_cms(
 
 
 def parse_args():
+    """Parse plotting options and validate selected clustering specifications.
+
+    Each ``--clusterings`` entry has the form
+    ``DISTANCE,ALGORITHM,K``. The string ``none`` is accepted for ``K`` on
+    Louvain selections, since Louvain chooses its own number of communities.
+
+    Returns:
+        Parsed arguments with ``clusterings`` converted to tuples of
+        ``(distance, algorithm, k)``.
+    """
     parser = argparse.ArgumentParser(
         description="Plot selected clustering results."
     )
@@ -490,6 +602,12 @@ def parse_args():
 # ---------------------------------------------------------------------
 
 def main():
+    """Load selected analysis results and write their comparison figures.
+
+    The script expects metadata and metrics at the configured base directory,
+    finds each requested assignment file and its saved embeddings, and writes
+    figures plus a compact summary under ``<base-dir>/plots``.
+    """
     args = parse_args()
 
     base_dir = args.base_dir

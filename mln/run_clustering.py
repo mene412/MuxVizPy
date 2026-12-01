@@ -1,3 +1,11 @@
+"""Run clustering analyses on molecular or PageRank sample-by-feature data.
+
+The command-line workflow loads a feature matrix and optional clinical labels,
+runs hierarchical clustering, K-means, and Louvain community detection, then
+writes cluster assignments, embeddings, stability estimates, and metrics under
+the selected output directory.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -40,12 +48,22 @@ def load_pagerank_matrix(
     input_dir: Path,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """
-    Load PageRank files and return a sample x gene matrix.
+    """Load per-sample PageRank CSVs into a sample-by-gene matrix.
 
-    Supports both:
-        - single-layer PageRank: 'pagerank'
-        - multilayer PageRank: 'multilayer_pagerank'
+    Each ``*_pagerank.csv`` file must contain ``gene`` and either ``pagerank``
+    or ``multilayer_pagerank``. Duplicate genes are averaged and genes missing
+    from a sample are filled with zero.
+
+    Args:
+        input_dir: Directory containing the per-sample PageRank CSV files.
+        logger: Logger used to report loading progress.
+
+    Returns:
+        A DataFrame indexed by sample ID with genes as columns.
+
+    Raises:
+        FileNotFoundError: If no matching PageRank files are found.
+        ValueError: If a file lacks the required gene or score columns.
     """
     logger.info(
         "Loading PageRank matrices from %s...",
@@ -157,8 +175,24 @@ def load_clustering_input(
     input_type: str,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """
-    Load clustering input and return a sample x feature matrix.
+    """Load a supported data source as a sample-by-feature matrix.
+
+    ``original`` matrices are transposed from genes-by-samples, while
+    ``original_pathway`` matrices are already samples-by-features. PageRank
+    directories are loaded through :func:`load_pagerank_matrix`. Missing
+    values are imputed with each feature's median (or zero when the entire
+    feature is missing), and non-finite values are rejected.
+
+    Args:
+        input_path: CSV file for matrix inputs, or directory for PageRank.
+        input_type: One of ``original``, ``original_pathway``, or ``pagerank``.
+        logger: Logger used to report loading and imputation details.
+
+    Returns:
+        A numeric DataFrame with samples as rows and features as columns.
+
+    Raises:
+        ValueError: If the input type is unknown or values remain non-finite.
     """
 
     if input_type == "original":
@@ -234,8 +268,19 @@ def merge_clinical_metadata(
     clinical_file: Path,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """
-    Load clinical metadata and align it to sample IDs.
+    """Load selected clinical columns and align rows to the requested samples.
+
+    The sample key is ``participant_tissue``. Duplicate keys keep their first
+    row. If the file or sample-key column is unavailable, an empty metadata
+    frame indexed by the requested sample IDs is returned.
+
+    Args:
+        sample_ids: Sample identifiers to preserve and align in the result.
+        clinical_file: CSV file containing clinical annotations.
+        logger: Logger used to report missing files and match counts.
+
+    Returns:
+        Metadata indexed in the same order as ``sample_ids``.
     """
     sample_ids = sample_ids.astype(str)
 
@@ -337,6 +382,11 @@ def infer_group(
     sample_ids: pd.Index,
     metadata: pd.DataFrame,
 ) -> pd.Series:
+    """Return the clinical ``group`` labels aligned to ``sample_ids``.
+
+    If metadata has no ``group`` column, return an object-typed series of
+    missing values indexed by the requested sample IDs.
+    """
 
     if "group" not in metadata.columns:
 
@@ -354,6 +404,12 @@ def summarize_pagerank_matrix(
     matrix: pd.DataFrame,
     output_dir: Path,
 ) -> pd.DataFrame:
+    """Calculate per-sample score summaries and write a QC CSV.
+
+    The summary includes row-wise score statistics and counts of zero and
+    nonzero features. It is saved as ``pagerank_patient_qc.csv`` in
+    ``output_dir``.
+    """
 
     summary = pd.DataFrame(
         index=matrix.index
@@ -388,6 +444,7 @@ def summarize_pagerank_matrix(
 def make_representation(
     matrix: pd.DataFrame,
 ) -> np.ndarray:
+    """Return a copied floating-point NumPy array for clustering algorithms."""
 
     return (
         matrix
@@ -402,6 +459,15 @@ def hierarchical_labels(
     k: int,
     distance: str,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Cluster samples hierarchically and return labels and linkage matrix.
+
+    Ward linkage with Euclidean distance is used for ``euclidean``; average
+    linkage over pairwise distances is used for ``cosine`` and ``correlation``.
+    Labels are numbered from one.
+
+    Raises:
+        ValueError: If ``distance`` is not supported.
+    """
 
     if distance == "euclidean":
 
@@ -447,6 +513,7 @@ def kmeans_labels(
     k: int,
     random_state: int = 42,
 ) -> np.ndarray:
+    """Fit K-means and return cluster labels numbered from one."""
 
     return (
         KMeans(
@@ -465,6 +532,11 @@ def clustering_function_for_stability(
     distance: str,
     random_state: int,
 ) -> np.ndarray:
+    """Adapter that runs hierarchical clustering for stability resampling.
+
+    ``random_state`` is accepted to match the callback interface used by the
+    stability utilities; hierarchical clustering itself is deterministic.
+    """
 
     labels, _ = hierarchical_labels(
         X,
@@ -485,6 +557,15 @@ def build_knn_graph(
     metric: str = "cosine",
     mutual: bool = True,
 ) -> nx.Graph:
+    """Build a weighted sample graph from nearest-neighbor relationships.
+
+    Edge weights are cosine similarity for cosine distance, or ``1 / (1 +
+    distance)`` for other metrics. When ``mutual`` is true, an edge is kept
+    only when each endpoint appears in the other's neighbor set.
+
+    Raises:
+        ValueError: If fewer than three samples are supplied.
+    """
 
     n_samples = X.shape[0]
 
@@ -579,6 +660,15 @@ def louvain_labels(
     mutual: bool = True,
     random_state: int = 42,
 ) -> tuple[np.ndarray, nx.Graph]:
+    """Detect Louvain communities in a k-nearest-neighbor sample graph.
+
+    Communities are sorted by their smallest sample index so labels are
+    deterministic for a fixed graph and random seed.
+
+    Returns:
+        A pair containing one-based labels for every sample and the graph
+        used for community detection.
+    """
 
     graph = build_knn_graph(
         X,
@@ -622,55 +712,41 @@ def louvain_labels(
 # Embeddings
 # ---------------------------------------------------------------------
 
-def export_embeddings(
+def calculate_embeddings(
     X: np.ndarray,
-    sample_ids: pd.Index,
-    labels: np.ndarray,
-    metadata: pd.DataFrame,
-    out_dir: Path,
-    prefix: str,
     random_state: int = 42,
-) -> None:
+) -> dict[str, tuple[str, tuple[str, str], np.ndarray]]:
+    """Calculate two-dimensional embeddings once for a sample matrix.
 
-    # -------------------------------------------------------------
-    # PCA
-    # -------------------------------------------------------------
+    PCA coordinates are always calculated. t-SNE is calculated when there
+    are at least ten samples, and UMAP is calculated when ``umap-learn`` is
+    installed. The returned mapping contains each output filename suffix,
+    coordinate column names, and the coordinate array. These coordinates
+    depend on ``X`` and the random seed, not on cluster labels or metadata.
+
+    Args:
+        X: Numeric samples-by-features array to embed.
+        random_state: Seed used by stochastic embedding algorithms.
+
+    Returns:
+        Mapping from embedding name to its filename suffix, coordinate column
+        names, and samples-by-two coordinate array.
+    """
+    embeddings = {}
 
     pca = PCA(
         n_components=2,
         random_state=random_state,
     )
 
-    coords_pca = pca.fit_transform(X)
-
-    df_pca = pd.DataFrame({
-        "sample_id": sample_ids,
-        "PC1": coords_pca[:, 0],
-        "PC2": coords_pca[:, 1],
-        "cluster": labels,
-    })
-
-    for column in [
-        "group",
-        "CMScaller",
-    ]:
-
-        if column in metadata.columns:
-            df_pca[column] = (
-                metadata[column].values
-            )
-
-    df_pca.to_csv(
-        out_dir
-        / f"{prefix}_pca.csv",
-        index=False,
+    embeddings["pca"] = (
+        "_pca.csv",
+        ("PC1", "PC2"),
+        pca.fit_transform(X),
     )
 
-    # -------------------------------------------------------------
-    # t-SNE
-    # -------------------------------------------------------------
-
-    if len(sample_ids) >= 10:
+    n_samples = X.shape[0]
+    if n_samples >= 10:
 
         from sklearn.manifold import TSNE
 
@@ -678,7 +754,7 @@ def export_embeddings(
             30,
             max(
                 5,
-                (len(sample_ids) - 1) // 3,
+                (n_samples - 1) // 3,
             ),
         )
 
@@ -690,24 +766,11 @@ def export_embeddings(
             learning_rate="auto",
         )
 
-        coords_tsne = (
-            tsne.fit_transform(X)
+        embeddings["tsne"] = (
+            "_tsne_coordinates.csv",
+            ("dim1", "dim2"),
+            tsne.fit_transform(X),
         )
-
-        pd.DataFrame({
-            "sample_id": sample_ids,
-            "dim1": coords_tsne[:, 0],
-            "dim2": coords_tsne[:, 1],
-            "cluster": labels,
-        }).to_csv(
-            out_dir
-            / f"{prefix}_tsne_coordinates.csv",
-            index=False,
-        )
-
-    # -------------------------------------------------------------
-    # UMAP
-    # -------------------------------------------------------------
 
     try:
 
@@ -719,29 +782,60 @@ def export_embeddings(
                 15,
                 max(
                     2,
-                    len(sample_ids) - 1,
+                    n_samples - 1,
                 ),
             ),
             random_state=random_state,
         )
 
-        coords_umap = (
-            reducer.fit_transform(X)
-        )
-
-        pd.DataFrame({
-            "sample_id": sample_ids,
-            "dim1": coords_umap[:, 0],
-            "dim2": coords_umap[:, 1],
-            "cluster": labels,
-        }).to_csv(
-            out_dir
-            / f"{prefix}_umap_coordinates.csv",
-            index=False,
+        embeddings["umap"] = (
+            "_umap_coordinates.csv",
+            ("dim1", "dim2"),
+            reducer.fit_transform(X),
         )
 
     except ImportError:
         pass
+
+    return embeddings
+
+
+def export_embeddings(
+    embeddings: dict[str, tuple[str, tuple[str, str], np.ndarray]],
+    sample_ids: pd.Index,
+    labels: np.ndarray,
+    metadata: pd.DataFrame,
+    out_dir: Path,
+    prefix: str,
+) -> None:
+    """Write precomputed embedding coordinates with one clustering's labels.
+
+    PCA outputs also include available group and CMS metadata, matching the
+    original output format. t-SNE and UMAP outputs contain sample IDs,
+    coordinates, and cluster labels.
+
+    Args:
+        embeddings: Coordinates returned by :func:`calculate_embeddings`.
+        sample_ids: Sample IDs in the same row order as the coordinates.
+        labels: Cluster label for each sample.
+        metadata: Clinical metadata aligned to ``sample_ids``.
+        out_dir: Directory in which the embedding CSVs are written.
+        prefix: Filename prefix identifying the clustering result.
+    """
+    for name, (suffix, coordinate_columns, coordinates) in embeddings.items():
+        output = pd.DataFrame({
+            "sample_id": sample_ids,
+            coordinate_columns[0]: coordinates[:, 0],
+            coordinate_columns[1]: coordinates[:, 1],
+            "cluster": labels,
+        })
+
+        if name == "pca":
+            for column in ("group", "CMScaller"):
+                if column in metadata.columns:
+                    output[column] = metadata[column].values
+
+        output.to_csv(out_dir / f"{prefix}{suffix}", index=False)
 
 
 # ---------------------------------------------------------------------
@@ -754,6 +848,10 @@ def export_assignments(
     metadata: pd.DataFrame,
     output_path: Path,
 ) -> pd.DataFrame:
+    """Write sample cluster labels with available clinical annotations.
+
+    Returns the same assignment table that was written to ``output_path``.
+    """
 
     assignments = pd.DataFrame({
         "sample_id": sample_ids,
@@ -782,6 +880,11 @@ def export_cms_contingency(
     assignments: pd.DataFrame,
     output_path: Path,
 ) -> None:
+    """Write a cluster-by-CMS contingency table for tumor samples, if present.
+
+    No file is written when CMS labels are unavailable or no labeled tumor
+    samples are present.
+    """
 
     if "CMScaller" not in assignments.columns:
         return
@@ -825,6 +928,33 @@ def run_analysis(
     random_state: int,
     logger: logging.Logger,
 ) -> pd.DataFrame:
+    """Run clustering methods, evaluate them, and save all analysis outputs.
+
+    For each requested distance and valid cluster count, this runs hierarchical
+    clustering and (for Euclidean distance) K-means. It also runs Louvain once
+    using the configured nearest-neighbor graph. Assignments, embeddings,
+    optional CMS contingency tables, Louvain edges, gap statistics, and a
+    combined metrics table are written under ``output_dir``.
+
+    Args:
+        matrix: Numeric samples-by-features input matrix.
+        metadata: Clinical metadata indexed in the same sample order.
+        analysis_name: Prefix used to identify this analysis in output files.
+        output_dir: Directory in which analysis outputs are created.
+        k_values: Cluster counts to evaluate.
+        distances: Distance metrics for hierarchical clustering.
+        louvain_k: Number of neighbors used to construct the Louvain graph.
+        louvain_res: Louvain resolution parameter.
+        louvain_metric: Distance metric used to construct the graph.
+        louvain_mutual: Whether to keep mutual-neighbor edges only.
+        n_repeats: Number of stability resampling iterations.
+        stability_fraction: Fraction of samples retained in each iteration.
+        random_state: Seed used by stochastic algorithms.
+        logger: Logger for progress and summary messages.
+
+    Returns:
+        A DataFrame containing metrics for all completed clustering runs.
+    """
 
     output_dir.mkdir(
         parents=True,
@@ -851,6 +981,10 @@ def run_analysis(
 
     X = make_representation(
         matrix
+    )
+    embeddings = calculate_embeddings(
+        X,
+        random_state=random_state,
     )
 
     # -------------------------------------------------------------
@@ -983,7 +1117,7 @@ def run_analysis(
             )
 
             export_embeddings(
-                X,
+                embeddings,
                 matrix.index,
                 labels_h,
                 metadata,
@@ -992,7 +1126,6 @@ def run_analysis(
                     f"{analysis_name}_hierarchical_"
                     f"{distance}_k{k}"
                 ),
-                random_state=random_state,
             )
 
             export_cms_contingency(
@@ -1074,7 +1207,7 @@ def run_analysis(
                 )
 
                 export_embeddings(
-                    X,
+                    embeddings,
                     matrix.index,
                     labels_k,
                     metadata,
@@ -1082,7 +1215,6 @@ def run_analysis(
                     prefix=(
                         f"{analysis_name}_kmeans_k{k}"
                     ),
-                    random_state=random_state,
                 )
 
                 export_cms_contingency(
@@ -1195,13 +1327,12 @@ def run_analysis(
     )
 
     export_embeddings(
-        X,
+        embeddings,
         matrix.index,
         labels_louvain,
         metadata,
         louvain_dir,
         prefix=f"{analysis_name}_louvain",
-        random_state=random_state,
     )
 
     export_cms_contingency(
@@ -1248,6 +1379,7 @@ def run_analysis(
 # ---------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
+    """Parse command-line options for input, clustering, and output settings."""
 
     parser = argparse.ArgumentParser(
         description=(
@@ -1430,6 +1562,11 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------
 
 def main() -> None:
+    """Validate CLI inputs, run the analysis, and aggregate result metrics.
+
+    Invalid paths, parameter ranges, or matrix contents are reported through
+    the logger and terminate the command with a nonzero exit status.
+    """
 
     logging.basicConfig(
         level=logging.INFO,

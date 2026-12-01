@@ -1,414 +1,466 @@
+"""Build patient multiplex networks from two or three molecular layers.
+
+Each layer is a gene-by-sample CSV and all layers share one pathway topology.
+For each sample shared by every input matrix, the pathway adjacency is weighted
+within each layer by the product of endpoint values. Corresponding nodes are
+coupled pairwise across layers with weight ``omega * value_i * value_j``.
+The resulting network is saved as GraphML and as a sparse supra-adjacency
+matrix for the multilayer PageRank workflow.
+
+The legacy ``--rna_path`` and ``--methyl_path`` options remain supported. To
+provide arbitrary layer names or three layers, repeat ``--layer NAME=CSV``.
+"""
+
+from __future__ import annotations
+
 import argparse
-import os
-import pandas as pd
-import numpy as np
-import scipy.sparse as sp
-import graph_tool as gt
+from pathlib import Path
 from typing import Dict, List, Tuple
 
-from MuxVizPy.utils import parsing as parsing_utils
+import graph_tool as gt
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
 
 
 def load_and_preprocess_data(
-    rna_path: str, 
-    methyl_path: str, 
-    pathway_path: str
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    Load RNA expression, DNA methylation, and KEGG pathway CSV files.
-    
-    Parameters
-    ----------
-    rna_path : str
-        Path to RNA data CSV (rows=genes, columns=samples).
-    methyl_path : str
-        Path to Methylation data CSV (rows=genes, columns=samples).
-    pathway_path : str
-        Path to pathway interactions CSV ("from", "to").
+    layer_paths: Dict[str, Path],
+    pathway_path: Path,
+) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame]:
+    """Load molecular matrices and a pathway edge list, then validate them.
 
-    Returns
-    -------
-    Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
-        DataFrames for RNA, methylation, and pathway data.
-    """
-    rna_df = pd.read_csv(rna_path, index_col=0)
-    methyl_df = pd.read_csv(methyl_path, index_col=0)
-    pathway_df = pd.read_csv(pathway_path)
+    Matrices must have genes as rows and samples as columns. Values are parsed
+    as numbers, gene names and sample IDs are stripped of surrounding spaces,
+    and missing measurements are filled with each gene's median across
+    samples. Every layer must have at least one sample in common with the
+    others, and pathway rows must contain ``from`` and ``to`` columns.
 
-    # These matrices are expected to contain gene x sample numeric values.
-    # Missing molecular measurements would otherwise propagate NaNs into
-    # weighted adjacency matrices and make PageRank invalid. Impute each
-    # gene's missing measurements with its median across samples.
-    for matrix_name, matrix in (
-        ("RNA", rna_df),
-        ("methylation", methyl_df),
-    ):
+    Args:
+        layer_paths: Ordered mapping from layer name to its molecular CSV.
+        pathway_path: CSV containing the shared pathway topology.
+
+    Returns:
+        Pair of cleaned layer matrices and the cleaned pathway edge list.
+
+    Raises:
+        ValueError: If a matrix is empty, has a gene with no measurements,
+            contains non-finite values, or required pathway columns are absent.
+    """
+    matrices = {}
+    for layer_name, path in layer_paths.items():
+        matrix = pd.read_csv(path, index_col=0)
+        if matrix.empty:
+            raise ValueError(f"The {layer_name} matrix is empty: {path}")
+
+        matrix.index = matrix.index.astype(str).str.strip()
+        matrix.columns = matrix.columns.astype(str).str.strip()
         matrix = matrix.apply(pd.to_numeric, errors="coerce")
+
         missing_count = int(matrix.isna().sum().sum())
         if missing_count:
             gene_medians = matrix.median(axis=1)
-            all_missing_genes = gene_medians[gene_medians.isna()].index
-            if len(all_missing_genes):
+            all_missing = gene_medians[gene_medians.isna()].index.tolist()
+            if all_missing:
                 raise ValueError(
-                    f"{matrix_name} matrix has {len(all_missing_genes)} genes "
-                    "with no numeric measurements; cannot median-impute them."
+                    f"{layer_name} has {len(all_missing)} genes with no numeric "
+                    "measurements; their missing values cannot be imputed."
                 )
             matrix = matrix.T.fillna(gene_medians).T
             print(
-                f"Imputed {missing_count} missing {matrix_name} values "
+                f"Imputed {missing_count} missing {layer_name} values "
                 "with gene-wise medians across samples."
             )
 
         if not np.isfinite(matrix.to_numpy(dtype=float)).all():
             raise ValueError(
-                f"{matrix_name} matrix contains non-finite values after preprocessing."
+                f"{layer_name} matrix contains non-finite values after preprocessing."
             )
+        matrices[layer_name] = matrix.astype(float)
 
-        if matrix_name == "RNA":
-            rna_df = matrix
-        else:
-            methyl_df = matrix
-
-    missing_columns = set(rna_df.columns).symmetric_difference(methyl_df.columns)
-    if missing_columns:
+    shared_samples = set.intersection(
+        *(set(matrix.columns) for matrix in matrices.values())
+    )
+    if not shared_samples:
+        raise ValueError("The molecular matrices have no samples in common.")
+    if any(set(matrix.columns) != shared_samples for matrix in matrices.values()):
         print(
-            f"Warning: RNA and methylation sample columns differ; "
-            f"the network builder will use their {len(set(rna_df.columns) & set(methyl_df.columns))} "
-            "shared samples."
+            f"Warning: layer sample columns differ; using the "
+            f"{len(shared_samples)} samples shared by all layers."
         )
 
-    required_pathway_columns = {"from", "to"}
-    if not required_pathway_columns.issubset(pathway_df.columns):
+    pathway = pd.read_csv(pathway_path)
+    required = {"from", "to"}
+    if not required.issubset(pathway.columns):
         raise ValueError(
             "Pathway file must contain 'from' and 'to' columns; "
-            f"found {list(pathway_df.columns)}."
+            f"found {list(pathway.columns)}."
         )
 
-    pathway_nodes = set(
-        pathway_df["from"].dropna().astype(str).str.strip()
-    ) | set(
-        pathway_df["to"].dropna().astype(str).str.strip()
+    pathway = pathway[["from", "to"]].dropna().copy()
+    pathway["from"] = pathway["from"].astype(str).str.strip()
+    pathway["to"] = pathway["to"].astype(str).str.strip()
+    pathway = pathway[(pathway["from"] != "") & (pathway["to"] != "")]
+    if pathway.empty:
+        raise ValueError("The pathway file contains no valid interactions.")
+
+    pathway_nodes = set(pathway["from"]) | set(pathway["to"])
+    pathway_genes = {
+        gene.strip()
+        for node in pathway_nodes
+        for gene in node.split(",")
+        if gene.strip()
+    }
+    measured_genes = set().union(
+        *(set(matrix.index) for matrix in matrices.values())
     )
-    measured_genes = set(rna_df.index.astype(str).str.strip())
-    unmeasured_nodes = pathway_nodes - measured_genes
-    if unmeasured_nodes:
+    unmeasured = pathway_genes - measured_genes
+    if unmeasured:
         print(
-            f"Warning: {len(unmeasured_nodes)} of {len(pathway_nodes)} "
-            "STRING nodes are absent from the molecular matrices; their "
-            "values will be set to zero."
+            f"Warning: {len(unmeasured)} of {len(pathway_genes)} pathway genes "
+            "are absent from all molecular matrices; they will be ignored when "
+            "complex-node values are aggregated. A node with no measured genes "
+            "gets value zero."
         )
-    
-    return rna_df, methyl_df, pathway_df
+
+    return matrices, pathway
 
 
-def extract_pathway_nodes(pathway_df: pd.DataFrame) -> List[str]:
+def extract_pathway_nodes(pathway: pd.DataFrame) -> List[str]:
+    """Return sorted unique node names appearing in the pathway edge list.
+
+    Comma-separated complex names remain a single network node.
+
+    Args:
+        pathway: Edge list with ``from`` and ``to`` columns.
+
+    Returns:
+        Sorted list of distinct pathway node names.
     """
-    Extract the set of unique nodes (single genes or complex nodes) from the pathway.
-    """
-    nodes = set(pathway_df["from"].dropna().unique()).union(
-        set(pathway_df["to"].dropna().unique())
-    )
-    return sorted(list(nodes))
+    nodes = set(pathway["from"]) | set(pathway["to"])
+    return sorted(nodes)
 
 
 def aggregate_complex_value(
-    complex_node: str, 
-    patient_col: pd.Series, 
-    agg_func: str = "mean"
+    node_name: str,
+    sample_values: pd.Series,
+    agg_func: str = "mean",
 ) -> float:
-    """
-    Decompose (explode) a complex node into its component genes extracted from the 
-    patient profile, and calculate their aggregation (mean or median).
+    """Get a sample-specific value for a gene or complex pathway node.
 
-    Parameters
-    ----------
-    complex_node : str
-        Node string, e.g., "CASP9,APPL1" or "ABL1".
-    patient_col : pd.Series
-        Expression or methylation series for a single patient (index = gene names).
-    agg_func : str
-        Aggregation method: "mean" or "median".
+    For a complex, values of component genes present in ``sample_values`` are
+    combined by mean or median. A node with no measured component genes gets
+    value zero.
 
-    Returns
-    -------
-    float
-        Aggregated normalized value for the node.
+    Args:
+        node_name: Gene name or comma-separated complex name.
+        sample_values: One sample's molecular values indexed by gene name.
+        agg_func: Aggregation method, either ``mean`` or ``median``.
+
+    Returns:
+        Aggregated floating-point molecular value.
+
+    Raises:
+        ValueError: If ``agg_func`` is unsupported.
     """
-    genes = [g.strip() for g in complex_node.split(",")]
-    # Filter only genes actually present in the patient's matrix
-    available_genes = [g for g in genes if g in patient_col.index]
-    
-    if not available_genes:
-        return 0.0  # Fallback default if no gene is found in the dataset
-    
-    values = patient_col.loc[available_genes].to_numpy(dtype=float)
-    
+    genes = [gene.strip() for gene in node_name.split(",") if gene.strip()]
+    available = [gene for gene in genes if gene in sample_values.index]
+    if not available:
+        return 0.0
+
+    values = sample_values.loc[available].to_numpy(dtype=float)
+    if agg_func == "mean":
+        return float(np.mean(values))
     if agg_func == "median":
         return float(np.median(values))
-    else:  # Default: mean
-        return float(np.mean(values))
+    raise ValueError(f"Unsupported complex-node aggregation: {agg_func}")
 
 
 def build_patient_multiplex(
     patient_id: str,
-    rna_df: pd.DataFrame,
-    methyl_df: pd.DataFrame,
-    pathway_df: pd.DataFrame,
+    layer_matrices: Dict[str, pd.DataFrame],
+    pathway: pd.DataFrame,
     omega: float = 1.0,
-    agg_func: str = "mean"
+    agg_func: str = "mean",
 ) -> Tuple[sp.csr_matrix, Dict[str, int], Dict[int, str], gt.Graph, pd.DataFrame]:
-    """
-    Create a two-layer multiplex network (Layer 0 = RNA, Layer 1 = DNA methylation) 
-    for a specific patient/sample.
+    """Build a weighted multiplex graph for one sample across all input layers.
 
-    Parameters
-    ----------
-    patient_id : str
-        Sample/patient identifier.
-    rna_df : pd.DataFrame
-        RNA matrix.
-    methyl_df : pd.DataFrame
-        Methylation matrix.
-    pathway_df : pd.DataFrame
-        DataFrame of intra-layer edges.
-    omega : float
-        Inter-layer coupling strength between layers.
-    agg_func : str
-        Complex node aggregation function ("mean" or "median").
+    Every layer uses the same directed pathway topology. Each intra-layer edge
+    is scaled by the product of its endpoint values. Every pair of layers is
+    coupled symmetrically at each physical node with weight ``omega`` times
+    the two layer-specific values.
 
-    Returns
-    -------
-    Tuple[sp.csr_matrix, Dict[str, int], Dict[int, str], gt.Graph, pd.DataFrame]
-        - supra_adj: CSR sparse supra-adjacency matrix (2N x 2N)
-        - node_to_id: Mapping of node name -> integer index [0, N-1]
-        - id_to_node: Mapping of integer index -> node name
-        - g_multi: Single multi-layer graph in graph-tool format
-        - node_attributes_df: DataFrame with aggregated RNA and methylation values for each node
+    Layer blocks are ordered as they appear in ``layer_matrices``. Within each
+    block, physical nodes use the sorted order returned by
+    :func:`extract_pathway_nodes`.
+
+    Args:
+        patient_id: Sample ID present in every layer matrix.
+        layer_matrices: Ordered mapping from layer name to gene-by-sample data.
+        pathway: Shared pathway edge list with ``from`` and ``to`` columns.
+        omega: Pairwise inter-layer coupling strength.
+        agg_func: Complex-node aggregation method (``mean`` or ``median``).
+
+    Returns:
+        Tuple containing the CSR supra-adjacency matrix, node-name-to-index
+        mapping, reverse index-to-name mapping, graph-tool graph, and a table
+        of per-node values with one column per layer.
     """
-    nodes = extract_pathway_nodes(pathway_df)
-    N = len(nodes)
-    print(f"{N} nodes in the network")
+    if len(layer_matrices) not in (2, 3):
+        raise ValueError("Multiplex networks must contain two or three layers.")
+    if not np.isfinite(omega) or omega < 0:
+        raise ValueError("omega must be a finite non-negative number.")
+    if agg_func not in {"mean", "median"}:
+        raise ValueError("agg_func must be 'mean' or 'median'.")
+
+    layer_names = list(layer_matrices)
+    nodes = extract_pathway_nodes(pathway)
+    n_nodes = len(nodes)
+    if n_nodes == 0:
+        raise ValueError("The pathway contains no nodes.")
     node_to_id = {node: idx for idx, node in enumerate(nodes)}
-    id_to_node = {idx: node for idx, node in enumerate(nodes)}
+    id_to_node = {idx: node for node, idx in node_to_id.items()}
 
-    # 1. Intra-Layer Graph Construction (Pathway)
-    # Initializes a new directed graph using graph-tool
-    g_intra = gt.Graph(directed=True)
-    # Add N vertices to the graph
-    g_intra.add_vertex(N)
-    
-    edge_list = []
-    for _, row in pathway_df.iterrows():
-        u_str, v_str = str(row["from"]).strip(), str(row["to"]).strip()
-        if u_str in node_to_id and v_str in node_to_id:
-            edge_list.append((node_to_id[u_str], node_to_id[v_str]))
+    # Create one sparse adjacency matrix for the shared directed topology.
+    edge_rows = []
+    edge_cols = []
+    for source, target in pathway[["from", "to"]].itertuples(index=False, name=None):
+        if source in node_to_id and target in node_to_id:
+            edge_rows.append(node_to_id[source])
+            edge_cols.append(node_to_id[target])
+    topology = sp.coo_matrix(
+        (np.ones(len(edge_rows)), (edge_rows, edge_cols)),
+        shape=(n_nodes, n_nodes),
+        dtype=float,
+    ).tocsr()
 
-    # Add all validated edges  
-    g_intra.add_edge_list(edge_list)
-    
-    # Intra-layer adjacency matrix NxN in SciPy Sparse CSR format
-    intra_adj = gt.spectral.adjacency(g_intra).tocsr()
-    # Both layers share the same intra-layer pathway topology
-    intra_networks = [intra_adj, intra_adj]
-    
-    # 2. Compute RNA and Methylation profiles for the specific patient
-    patient_rna = rna_df[patient_id]
-    patient_methyl = methyl_df[patient_id]
-    
-    rna_vals = np.array([aggregate_complex_value(node, patient_rna, agg_func) for node in nodes])
-    methyl_vals = np.array([aggregate_complex_value(node, patient_methyl, agg_func) for node in nodes])
-    
-    node_attributes_df = pd.DataFrame({
-        "node_name": nodes,
-        "rna_expression": rna_vals,
-        "dna_methylation": methyl_vals
-    }, index=[node_to_id[node] for node in nodes])
+    layer_values = {}
+    weighted_intra = []
+    for layer_name, matrix in layer_matrices.items():
+        if patient_id not in matrix.columns:
+            raise KeyError(f"Sample {patient_id!r} is missing from layer {layer_name!r}.")
+        sample_values = matrix[patient_id]
+        values = np.asarray(
+            [aggregate_complex_value(node, sample_values, agg_func) for node in nodes],
+            dtype=float,
+        )
+        layer_values[layer_name] = values
+        diagonal = sp.diags(values, format="csr")
+        weighted_intra.append((diagonal @ topology @ diagonal).tocsr())
 
-    # 3. Intra-Layer Weighted Construction
-    D_rna = sp.diags(rna_vals, format="csr")
-    D_methyl = sp.diags(methyl_vals, format="csr")
+    n_layers = len(layer_names)
+    blocks = [[None for _ in range(n_layers)] for _ in range(n_layers)]
+    for layer_idx, adjacency in enumerate(weighted_intra):
+        blocks[layer_idx][layer_idx] = adjacency
 
-    # Double diagonal multiplication scales row u by Value_u and column v by Value_v
-    intra_adj_rna = D_rna @ intra_adj @ D_rna
-    intra_adj_methyl = D_methyl @ intra_adj @ D_methyl
+    # Couple every distinct layer pair using corresponding physical nodes.
+    for first in range(n_layers):
+        for second in range(first + 1, n_layers):
+            weights = omega * layer_values[layer_names[first]] * layer_values[layer_names[second]]
+            coupling = sp.diags(weights, format="csr")
+            blocks[first][second] = coupling
+            blocks[second][first] = coupling
 
-    # Combine weighted intra-layer topologies into block-diagonal structure
-    intra_block = sp.block_diag([intra_adj_rna, intra_adj_methyl], format="csr")
-    
-    # 4. Inter-Layer Weighted Construction
-    # Compute node-specific interlayer coupling weights: omega * rna * methylation
-    interlayer_weights = omega * rna_vals * methyl_vals
+    supra_adj = sp.bmat(blocks, format="csr")
 
-    # Off-diagonal blocks: Weighted diagonal coupling between replica nodes across layers
-    inter_diag = sp.diags(interlayer_weights, format="csr")
-
-    # Create off-diagonal blocks for 2 layers (Layer 0 <-> Layer 1)
-    inter_block = sp.bmat([
-        [None, inter_diag],
-        [inter_diag, None]
-    ], format="csr")
-
-    # Final supra-adjacency matrix (2N x 2N)
-    supra_adj = intra_block + inter_block
-
-    # 5. Generate Integrated graph-tool Graph
-    g_multi = gt.Graph(directed=True)
-    g_multi.add_vertex(2 * N)  # N nodes at layer 0 + N nodes at layer 1
-    
-    # Add edges from the supra-adjacency matrix
+    # Store only nonzero supra-adjacency entries in the graph-tool graph.
     coo = supra_adj.tocoo()
-    g_multi.add_edge_list(np.vstack([coo.row, coo.col]).T)
-    ep_weight = g_multi.new_edge_property("double")
-    ep_weight.a = coo.data
-    g_multi.ep["weight"] = ep_weight
-    
-    # Node and edge properties
-    vp_name = g_multi.new_vertex_property("string")
-    vp_layer = g_multi.new_vertex_property("int")
-    vp_value = g_multi.new_vertex_property("double")
-    
-    for i in range(N):
-        # Layer 0 (RNA)
-        v0 = i
-        vp_name[v0] = id_to_node[i]
-        vp_layer[v0] = 0
-        vp_value[v0] = rna_vals[i]
-        
-        # Layer 1 (Methylation)
-        v1 = i + N
-        vp_name[v1] = id_to_node[i]
-        vp_layer[v1] = 1
-        vp_value[v1] = methyl_vals[i]
-        
-    g_multi.vp["name"] = vp_name
-    g_multi.vp["layer"] = vp_layer
-    g_multi.vp["expression_or_methylation_val"] = vp_value
-    
-    return supra_adj, node_to_id, id_to_node, g_multi, node_attributes_df
+    graph = gt.Graph(directed=True)
+    graph.add_vertex(n_layers * n_nodes)
+    if coo.nnz:
+        graph.add_edge_list(np.column_stack((coo.row, coo.col)))
+        edge_weight = graph.new_edge_property("double")
+        edge_weight.a = coo.data
+        graph.ep["weight"] = edge_weight
+
+    vertex_name = graph.new_vertex_property("string")
+    vertex_layer = graph.new_vertex_property("int")
+    vertex_layer_name = graph.new_vertex_property("string")
+    vertex_value = graph.new_vertex_property("double")
+    for layer_idx, layer_name in enumerate(layer_names):
+        offset = layer_idx * n_nodes
+        for node_idx, node_name in enumerate(nodes):
+            vertex = offset + node_idx
+            vertex_name[vertex] = node_name
+            vertex_layer[vertex] = layer_idx
+            vertex_layer_name[vertex] = layer_name
+            vertex_value[vertex] = layer_values[layer_name][node_idx]
+
+    graph.vp["name"] = vertex_name
+    graph.vp["layer"] = vertex_layer
+    graph.vp["layer_name"] = vertex_layer_name
+    # Retain this property name for compatibility with existing plotting code.
+    graph.vp["expression_or_methylation_val"] = vertex_value
+
+    node_attributes = pd.DataFrame({"node_name": nodes})
+    for layer_name in layer_names:
+        node_attributes[layer_name] = layer_values[layer_name]
+    node_attributes.index = pd.RangeIndex(n_nodes, name="node_id")
+
+    return supra_adj, node_to_id, id_to_node, graph, node_attributes
 
 
 def save_multiplex_network(
-    output_dir: str,
+    output_dir: Path,
     patient_id: str,
+    layer_names: List[str],
     supra_adj: sp.csr_matrix,
-    g_multi: gt.Graph,
-    node_attributes_df: pd.DataFrame,
-    omega: float = 1.0,
-    agg_func: str = "mean"
-) -> None:
-    """
-    Save the network and related data to disk in reusable standard formats,
-    organized by patient ID and configuration parameters.
+    graph: gt.Graph,
+    node_attributes: pd.DataFrame,
+    omega: float,
+    agg_func: str,
+) -> Path:
+    """Save a sample's graph, supra-adjacency matrix, and node values.
 
-    Saved Formats:
-    1. GraphML: Full graph with node attributes and layers.
-    2. NPZ: Sparse supra-adjacency matrix.
-    3. CSV: Table containing node attributes (methylation and expression values per node).
+    Each sample/configuration gets a folder whose name includes the layer
+    names, coupling strength, and aggregation method. Filenames retain the
+    suffixes consumed by ``run_pagerank.py``.
+
+    Args:
+        output_dir: Root output directory.
+        patient_id: Sample ID used in filenames.
+        layer_names: Ordered names of the multiplex layers.
+        supra_adj: Sparse supra-adjacency matrix.
+        graph: Graph-tool representation of the multiplex graph.
+        node_attributes: Physical-node values for all layers.
+        omega: Pairwise inter-layer coupling strength.
+        agg_func: Complex-node aggregation method.
+
+    Returns:
+        Path to the created sample/configuration directory.
     """
-    # Format directory name with patient ID, omega, and agg_func
-    folder_name = f"{patient_id}_omega_{omega}_agg_func_{agg_func}"
-    patient_dir = os.path.join(output_dir, folder_name)
-    os.makedirs(patient_dir, exist_ok=True)
-    
-    # Save complete Graph in GraphML format
-    graphml_path = os.path.join(patient_dir, f"{patient_id}_multiplex.graphml")
-    g_multi.save(graphml_path)
-    
-    # Save Supra-Adjacency Matrix in compressed sparse NPZ format
-    npz_path = os.path.join(patient_dir, f"{patient_id}_supra_adj.npz")
-    sp.save_npz(npz_path, supra_adj)
-    
-    # Save Node Attributes to CSV
-    attr_path = os.path.join(patient_dir, f"{patient_id}_node_attributes.csv")
-    node_attributes_df.to_csv(attr_path)
+    layer_tag = "-".join(
+        "".join(char if char.isalnum() or char in "_.-" else "_" for char in name)
+        for name in layer_names
+    )
+    folder_name = f"{patient_id}_layers_{layer_tag}_omega_{omega}_agg_func_{agg_func}"
+    patient_dir = output_dir / folder_name
+    patient_dir.mkdir(parents=True, exist_ok=True)
+
+    graph.save(str(patient_dir / f"{patient_id}_multiplex.graphml"))
+    sp.save_npz(patient_dir / f"{patient_id}_supra_adj.npz", supra_adj)
+    node_attributes.to_csv(patient_dir / f"{patient_id}_node_attributes.csv")
+    return patient_dir
+
+
+def _parse_layer_specification(specification: str) -> Tuple[str, Path]:
+    """Parse one ``NAME=CSV`` layer command-line value."""
+    if "=" not in specification:
+        raise argparse.ArgumentTypeError("Layer must use the form NAME=CSV_PATH.")
+    name, path = specification.split("=", 1)
+    name = name.strip()
+    if not name or not path.strip():
+        raise argparse.ArgumentTypeError("Layer name and CSV path must be non-empty.")
+    return name, Path(path.strip())
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse and validate command line arguments."""
+    """Parse generalized layer inputs and multiplex construction options.
+
+    Use repeated ``--layer NAME=CSV`` options for two or three arbitrary
+    layers. The legacy ``--rna_path`` and ``--methyl_path`` options can still
+    be used together for the original RNA/DNA workflow.
+
+    Returns:
+        Parsed command-line arguments.
+    """
     parser = argparse.ArgumentParser(
-        description="Build multi-layer patient multiplex networks from omics and pathway data."
+        description="Build two- or three-layer multiplex networks from omics and pathway data."
     )
     parser.add_argument(
-        "--rna_path",
-        type=str,
-        required=True,
-        help="Path to RNA data CSV (rows=genes, columns=samples).",
+        "--layer",
+        action="append",
+        type=_parse_layer_specification,
+        metavar="NAME=CSV",
+        help="Layer name and gene-by-sample CSV; repeat for each layer (2 or 3).",
     )
-    parser.add_argument(
-        "--methyl_path",
-        type=str,
-        required=True,
-        help="Path to Methylation data CSV (rows=genes, columns=samples).",
-    )
+    parser.add_argument("--rna_path", type=Path, help="Legacy RNA matrix CSV.")
+    parser.add_argument("--methyl_path", type=Path, help="Legacy DNA methylation matrix CSV.")
     parser.add_argument(
         "--pathway_path",
-        type=str,
+        type=Path,
         required=True,
-        help="Path to pathway interactions CSV with 'from' and 'to' columns.",
+        help="Pathway edge-list CSV with 'from' and 'to' columns.",
     )
     parser.add_argument(
         "--output_dir",
-        type=str,
-        default="output/multiplex_networks",
-        help="Root directory where output patient folders are stored (default: output/multiplex_networks).",
+        type=Path,
+        default=Path("output/multiplex_networks"),
+        help="Root directory for sample network folders.",
     )
-    parser.add_argument(
-        "--omega",
-        type=float,
-        default=1.0,
-        help="Inter-layer coupling strength (default: 1.0).",
-    )
+    parser.add_argument("--omega", type=float, default=1.0, help="Pairwise inter-layer coupling strength.")
     parser.add_argument(
         "--agg_func",
-        type=str,
-        choices=["mean", "median"],
+        choices=("mean", "median"),
         default="mean",
-        help="Aggregation method for complex nodes: 'mean' or 'median' (default: mean).",
+        help="How to aggregate component genes in complex pathway nodes.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    if args.layer:
+        if args.rna_path or args.methyl_path:
+            parser.error("Use either --layer options or the legacy RNA/DNA options, not both.")
+        if len(args.layer) not in (2, 3):
+            parser.error("Provide exactly two or three --layer options.")
+        layer_paths = dict(args.layer)
+        if len(layer_paths) != len(args.layer):
+            parser.error("Layer names must be unique.")
+    else:
+        if not args.rna_path or not args.methyl_path:
+            parser.error("Provide two or three --layer options, or both --rna_path and --methyl_path.")
+        layer_paths = {
+            "RNA": args.rna_path,
+            "DNA_methylation": args.methyl_path,
+        }
+
+    args.layer_paths = layer_paths
+    return args
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Build and save one multiplex network for each shared sample."""
     args = parse_arguments()
+    for layer_name, path in args.layer_paths.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"Input file for layer {layer_name!r} not found: {path}")
+    if not args.pathway_path.is_file():
+        raise FileNotFoundError(f"Pathway file not found: {args.pathway_path}")
+    if not np.isfinite(args.omega) or args.omega < 0:
+        raise ValueError("--omega must be a finite non-negative number.")
 
-    print("Loading datasets...")
-    rna_df, methyl_df, pathway_df = load_and_preprocess_data(
-        rna_path=args.rna_path,
-        methyl_path=args.methyl_path,
-        pathway_path=args.pathway_path,
+    print("Loading molecular layers and pathway data...")
+    layer_matrices, pathway = load_and_preprocess_data(
+        args.layer_paths,
+        args.pathway_path,
     )
-
     patients = sorted(
-        list(set(rna_df.columns).intersection(set(methyl_df.columns)))
+        set.intersection(*(set(matrix.columns) for matrix in layer_matrices.values()))
     )
-    print(f"Found {len(patients)} common patients.")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    layer_names = list(layer_matrices)
+    print(f"Found {len(patients)} samples shared by all {len(layer_names)} layers.")
 
-    print(
-        f"Starting multiplex generation (omega={args.omega}, agg_func={args.agg_func})..."
-    )
-    for idx, p_id in enumerate(patients):
-        supra_adj, node_to_id, id_to_node, g_multi, node_attrs = (
-            build_patient_multiplex(
-                patient_id=p_id,
-                rna_df=rna_df,
-                methyl_df=methyl_df,
-                pathway_df=pathway_df,
-                omega=args.omega,
-                agg_func=args.agg_func,
-            )
-        )
-
-        save_multiplex_network(
-            output_dir=args.output_dir,
-            patient_id=p_id,
-            supra_adj=supra_adj,
-            g_multi=g_multi,
-            node_attributes_df=node_attrs,
+    for index, patient_id in enumerate(patients, start=1):
+        supra_adj, _, _, graph, node_attributes = build_patient_multiplex(
+            patient_id=patient_id,
+            layer_matrices=layer_matrices,
+            pathway=pathway,
             omega=args.omega,
             agg_func=args.agg_func,
         )
-        print(
-            f"[{idx+1}/{len(patients)}] Saved multiplex network for patient: {p_id}"
+        patient_dir = save_multiplex_network(
+            output_dir=args.output_dir,
+            patient_id=patient_id,
+            layer_names=layer_names,
+            supra_adj=supra_adj,
+            graph=graph,
+            node_attributes=node_attributes,
+            omega=args.omega,
+            agg_func=args.agg_func,
         )
+        print(f"[{index}/{len(patients)}] Saved multiplex network: {patient_dir}")
 
-    print("Processing complete!")
+    print("Multiplex network generation completed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,11 @@
+"""Run configured multiplex-network, PageRank, and clustering stages.
+
+This wrapper reads YAML settings and launches each stage as a separate Python
+process. The command-line skip flags override the corresponding YAML step
+settings. Its network-building command currently passes the legacy RNA and
+DNA methylation inputs to ``build_multiplex_networks.py``.
+"""
+
 import argparse
 from pathlib import Path
 import subprocess
@@ -6,11 +14,33 @@ import yaml
 
 
 def load_config(config_path: Path) -> dict:
+    """Read a YAML pipeline configuration file.
+
+    Args:
+        config_path: Path to the YAML file.
+
+    Returns:
+        The parsed YAML document, expected to be a mapping of pipeline
+        sections such as ``data``, ``network``, ``pagerank``, and ``clustering``.
+    """
     with open(config_path, "r") as f:
         return yaml.safe_load(f)
 
 
 def main():
+    """Parse pipeline options and run the enabled analysis stages.
+
+    The stages run in order: multiplex network construction, multilayer
+    PageRank, then sample clustering. ``--skip-*`` options disable individual
+    stages, while ``--only-clustering`` skips the first two. Each stage is
+    invoked with the current Python interpreter and any nonzero subprocess
+    exit status stops the pipeline.
+
+    Raises:
+        ValueError: If clustering is enabled but no clustering input can be
+            determined from the configuration.
+        subprocess.CalledProcessError: If an invoked stage exits unsuccessfully.
+    """
     parser = argparse.ArgumentParser(
         description="Run the multilayer network analysis pipeline."
     )

@@ -1,3 +1,10 @@
+"""Calculate internal, reference-label, gap, and stability metrics.
+
+The functions in this module evaluate sample cluster labels against numeric
+features or optional clinical labels. They also provide Gap statistic and
+subsampling-based stability calculations for the clustering workflows.
+"""
+
 from __future__ import annotations
 
 from typing import Callable, Sequence
@@ -5,7 +12,6 @@ from typing import Callable, Sequence
 import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import pdist
 from sklearn.cluster import KMeans
 from sklearn.metrics import adjusted_rand_score, silhouette_score
 
@@ -15,7 +21,16 @@ from sklearn.metrics import adjusted_rand_score, silhouette_score
 # ---------------------------------------------------------------------
 
 def safe_metric(metric_func: Callable, *args, **kwargs) -> float:
-    """Return a metric value or NaN if the metric cannot be computed."""
+    """Run a metric function and return NaN if it raises an exception.
+
+    Args:
+        metric_func: Metric function to call.
+        *args: Positional arguments forwarded to the metric function.
+        **kwargs: Keyword arguments forwarded to the metric function.
+
+    Returns:
+        The metric result converted to ``float``, or ``numpy.nan`` on failure.
+    """
     try:
         return float(metric_func(*args, **kwargs))
     except Exception:
@@ -27,13 +42,21 @@ def evaluate_labels(
     labels: np.ndarray,
     metric: str = "euclidean",
 ) -> dict:
-    """
-    Calculate internal clustering metrics.
+    """Calculate feature-based quality metrics for a clustering.
 
-    Metrics:
-        - silhouette
-        - within-cluster SSE
-        - within-cluster variance
+    Within-cluster SSE is the sum of squared distances from each point to its
+    cluster mean. The variance estimate divides this by ``n_samples -
+    n_clusters``. Silhouette is computed only when there are between two and
+    ``n_samples - 1`` distinct clusters; failures produce NaN.
+
+    Args:
+        X: Numeric samples-by-features array.
+        labels: Cluster label for each sample, in the same row order as ``X``.
+        metric: Distance metric passed to scikit-learn's silhouette score.
+
+    Returns:
+        Dictionary with ``silhouette``, ``within_cluster_sse``, and
+        ``within_cluster_variance`` values.
     """
     result = {
         "silhouette": np.nan,
@@ -82,17 +105,20 @@ def evaluate_reference_labels(
     predicted_labels: np.ndarray,
     metadata: pd.DataFrame,
 ) -> dict:
-    """
-    Compare inferred clusters with clinical/reference labels.
+    """Compare predicted clusters with available clinical reference labels.
 
-    Two ARI values are calculated:
+    The adjusted Rand index (ARI) is calculated against ``group`` when at least
+    two non-missing samples and two reference categories are available. CMS
+    ARI uses only samples marked ``Tumor`` with a non-missing ``CMScaller``
+    value, and also requires at least two CMS categories.
 
-        ari_group:
-            Agreement with Tumor vs Normal.
+    Args:
+        predicted_labels: Cluster labels aligned row-for-row with ``metadata``.
+        metadata: DataFrame optionally containing ``group`` and ``CMScaller``.
 
-        ari_cms:
-            Agreement with CMScaller (CMS1-CMS4), using
-            Tumor samples only.
+    Returns:
+        Dictionary containing ``ari_group`` and ``ari_cms``; unavailable
+        comparisons are represented by NaN.
     """
     result = {
         "ari_group": np.nan,
@@ -166,7 +192,15 @@ def _hierarchical_euclidean_labels(
     X: np.ndarray,
     k: int,
 ) -> np.ndarray:
-    """Hierarchical clustering using Ward linkage."""
+    """Cluster samples with Ward linkage and Euclidean distance.
+
+    Args:
+        X: Numeric samples-by-features array.
+        k: Requested maximum number of clusters.
+
+    Returns:
+        One-based cluster labels for the samples.
+    """
     Z = linkage(
         X,
         method="ward",
@@ -187,16 +221,27 @@ def gap_statistic(
     n_refs: int = 50,
     random_state: int = 42,
 ) -> pd.DataFrame:
-    """
-    Calculate the Gap statistic.
+    """Estimate the Gap statistic over candidate cluster counts.
 
     Reference datasets are generated independently for each feature
     using uniform distributions bounded by the observed minimum and
-    maximum of that feature.
+    maximum of that feature. The result marks a selected cluster count using
+    the one-standard-error rule when adjacent values are available.
 
-    Supported methods:
-        - kmeans
-        - hierarchical
+    Args:
+        X: Numeric samples-by-features array.
+        k_values: Candidate cluster counts; values outside ``1 <= k < n`` are
+            skipped.
+        method: Either ``kmeans`` or ``hierarchical`` (Ward linkage).
+        n_refs: Number of uniformly sampled reference datasets per ``k``.
+        random_state: Seed controlling reference data and K-means fits.
+
+    Returns:
+        DataFrame with the algorithm, ``k``, observed log within-cluster SSE,
+        Gap value, standard error, and ``selected_k`` flag.
+
+    Raises:
+        ValueError: If ``method`` is not supported.
     """
     rng = np.random.default_rng(random_state)
 
@@ -210,6 +255,7 @@ def gap_statistic(
         k: int,
         seed: int,
     ) -> np.ndarray:
+        """Fit the selected clustering method to a data or reference array."""
 
         if method == "kmeans":
             return KMeans(
@@ -232,6 +278,7 @@ def gap_statistic(
         data: np.ndarray,
         labels: np.ndarray,
     ) -> float:
+        """Compute positive within-cluster sum of squared errors."""
 
         total = 0.0
 
@@ -367,14 +414,30 @@ def cluster_stability(
     fraction: float = 0.80,
     random_state: int = 42,
 ) -> float:
-    """
-    Estimate clustering stability using subsampling and ARI.
+    """Estimate cluster stability by comparing full and subsampled labels.
 
-    The clustering_function must have the signature:
+    The supplied callback is run once on all samples and then on each random
+    subset. Adjusted Rand scores compare each subset's labels with the matching
+    full-data labels. Stability is undefined (NaN) when there are too few
+    samples for the requested cluster count.
 
-        clustering_function(X, k, distance, random_state)
+    The callback must accept ``(X, k, distance, random_state)`` and return a
+    one-dimensional label array.
 
-    and return a one-dimensional label array.
+    Args:
+        X: Numeric samples-by-features array.
+        k: Number of clusters requested from the callback.
+        method: Algorithm name accepted for API compatibility; not otherwise
+            used by this function.
+        distance: Distance name forwarded to the callback.
+        clustering_function: Clustering callback with the signature above.
+        n_repeats: Number of random subsets to evaluate.
+        fraction: Target fraction of samples retained in each subset.
+        random_state: Seed for subset selection and callback runs.
+
+    Returns:
+        Mean adjusted Rand score across subsets, or NaN when the sample count
+        is too small or no scores are produced.
     """
     n = X.shape[0]
 
@@ -445,8 +508,28 @@ def louvain_stability(
     fraction: float = 0.80,
     random_state: int = 42,
 ) -> float:
-    """
-    Estimate Louvain stability using subsampling and ARI.
+    """Estimate Louvain stability by comparing full and subsampled communities.
+
+    Louvain is run on the full sample graph and on repeated random subsets.
+    Each subset's labels are compared with the full-data labels for the same
+    samples using adjusted Rand index. Stability is undefined (NaN) when there
+    are too few samples for the requested neighborhood size.
+
+    Args:
+        X: Numeric samples-by-features array.
+        louvain_function: Callable returning ``(labels, graph)`` and accepting
+            the Louvain options used here.
+        n_neighbors: Requested nearest-neighbor count for graph construction.
+        resolution: Louvain community-resolution parameter.
+        metric: Distance metric used to construct the graph.
+        mutual: Whether the graph uses mutual nearest neighbors.
+        n_repeats: Number of random subsets to evaluate.
+        fraction: Target fraction of samples retained in each subset.
+        random_state: Seed for subset selection and Louvain runs.
+
+    Returns:
+        Mean adjusted Rand score across subsets, or NaN when the sample count
+        is too small or no scores are produced.
     """
     n = X.shape[0]
 

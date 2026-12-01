@@ -27,19 +27,47 @@ METRIC_LABELS = {
 
 
 def _safe_name(value: str) -> str:
-    """Convert a relative path to a filename-friendly label."""
+    """Replace characters unsuitable for output filenames with underscores.
+
+    Args:
+        value: Setup label, usually a relative path.
+
+    Returns:
+        A filesystem-friendly string with leading/trailing underscores removed.
+    """
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_")
 
 
 def _set_cluster_ticks(ax: plt.Axes) -> None:
-    """Show every cluster count through five, preserving the wider spacing after."""
+    """Show integer ticks from 2 through 5 and retain existing ticks above 5.
+
+    This keeps the common small cluster counts readable while preserving
+    larger x-axis values already chosen by Matplotlib.
+
+    Args:
+        ax: Axes whose x-axis tick locations should be updated.
+    """
     existing = ax.get_xticks()
     ticks = sorted({2, 3, 4, 5, *(tick for tick in existing if tick > 5)})
     ax.set_xticks(ticks)
 
 
 def _read_metrics(csv_path: Path, root: Path) -> tuple[str, pd.DataFrame] | None:
-    """Read one aggregate file and return its display label and data."""
+    """Read and prepare one aggregate metrics CSV for plotting.
+
+    The returned frame receives a numeric ``_x`` column and a combined
+    ``_method`` label based on the algorithm and distance columns when
+    available. Rows with missing x values or metrics are retained here and
+    filtered by the plotting functions.
+
+    Args:
+        csv_path: Aggregate metrics CSV to read.
+        root: Search root used to derive the setup's relative display label.
+
+    Returns:
+        A pair of ``(setup_label, prepared_frame)``, or ``None`` if the file
+        cannot be read or lacks required data columns.
+    """
     try:
         frame = pd.read_csv(csv_path)
     except (OSError, pd.errors.ParserError) as exc:
@@ -89,7 +117,19 @@ def _read_metrics(csv_path: Path, root: Path) -> tuple[str, pd.DataFrame] | None
 def _plot_all(
     entries: list[tuple[str, pd.DataFrame]], output_dir: Path, root: Path
 ) -> Path:
-    """Create a shared-scale metric-by-setup panel figure."""
+    """Save one combined figure with a row per setup and column per metric.
+
+    Lines are grouped by algorithm/distance and averaged when multiple rows
+    share the same x value. The y scale is shared within each metric column.
+
+    Args:
+        entries: Setup labels paired with prepared metric DataFrames.
+        output_dir: Directory in which the image is saved.
+        root: Root directory name used in the figure title.
+
+    Returns:
+        Path to the combined ``clustering_metrics.png`` image.
+    """
     methods = sorted({
         method
         for _, frame in entries
@@ -145,7 +185,18 @@ def _plot_all(
 def _plot_individual(
     entries: list[tuple[str, pd.DataFrame]], output_dir: Path
 ) -> int:
-    """Save one full-size figure per setup and metric for easier inspection."""
+    """Save a separate full-size plot for each setup and metric with data.
+
+    Lines are grouped by method and averaged at duplicate x values. Setups or
+    metrics with no plottable values are skipped.
+
+    Args:
+        entries: Setup labels paired with prepared metric DataFrames.
+        output_dir: Directory in which the images are saved.
+
+    Returns:
+        Number of individual images written.
+    """
     written = 0
     for setup, frame in entries:
         prefix = _safe_name(setup) or "root"
@@ -181,7 +232,23 @@ def _plot_individual(
 
 
 def plot_metrics(input_path: Path) -> int:
-    """Find aggregate metric files below *input_path* and plot their metrics."""
+    """Find aggregate metric CSVs recursively and save comparison plots.
+
+    The combined and individual figures are written under
+    ``<input_path>/clustering/metric_plots``. Unreadable or incomplete CSVs
+    are skipped with a message.
+
+    Args:
+        input_path: Directory tree to search for
+            ``ALL_clustering_metrics.csv`` files.
+
+    Returns:
+        Number of images written, including the combined figure; returns zero
+        when no usable aggregate files are found.
+
+    Raises:
+        NotADirectoryError: If ``input_path`` does not resolve to a directory.
+    """
     root = input_path.expanduser().resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"Input path is not a directory: {root}")
@@ -206,6 +273,7 @@ def plot_metrics(input_path: Path) -> int:
 
 
 def main() -> None:
+    """Parse the input directory argument and generate clustering metric plots."""
     parser = argparse.ArgumentParser(
         description="Plot silhouette and ARI metrics from clustering output files."
     )

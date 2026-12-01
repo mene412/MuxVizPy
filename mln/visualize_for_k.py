@@ -1,7 +1,14 @@
+"""Compare silhouette scores across saved clustering results and cluster counts.
+
+The script loads the aggregated PageRank feature matrix and saved cluster
+assignments, recomputes silhouette scores for configured hierarchical and
+K-means cluster counts plus Louvain, and writes individual and combined plots
+under ``OUTPUT_DIR``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
-import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -28,7 +35,7 @@ DPI = 300
 
 
 def configure_plotting() -> None:
-    """Configure matplotlib for clean publication-style figures."""
+    """Set shared Matplotlib defaults for the generated figures."""
     plt.rcParams.update({
         "figure.dpi": 120,
         "savefig.dpi": DPI,
@@ -45,10 +52,20 @@ def configure_plotting() -> None:
 
 
 def make_dir(path: Path) -> None:
+    """Create ``path`` and any missing parent directories."""
     path.mkdir(parents=True, exist_ok=True)
 
 
 def save_figure(fig, path: Path) -> None:
+    """Save a figure in the enabled formats, then close it.
+
+    The module-level ``SAVE_PNG`` and ``SAVE_PDF`` flags control which formats
+    are written. The parent directory is created if needed.
+
+    Args:
+        fig: Matplotlib figure to save.
+        path: Destination path; its suffix is replaced by each enabled format.
+    """
     make_dir(path.parent)
 
     if SAVE_PNG:
@@ -68,6 +85,14 @@ def save_figure(fig, path: Path) -> None:
 
 
 def read_csv_safe(path: Path) -> pd.DataFrame | None:
+    """Read a CSV and return ``None`` after printing a message on failure.
+
+    Args:
+        path: CSV file to read.
+
+    Returns:
+        The loaded DataFrame, or ``None`` when the file is absent or unreadable.
+    """
     if not path.exists():
         print(f"[!] Missing: {path}")
         return None
@@ -87,6 +112,20 @@ def read_csv_safe(path: Path) -> pd.DataFrame | None:
 
 
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load the configured PageRank matrix and aggregate clustering metrics.
+
+    If the aggregate metrics file is missing, individual clustering metrics
+    CSVs are concatenated and saved as the aggregate file. The matrix is
+    indexed by its first column, converted to numeric values, and has invalid
+    or missing entries replaced with zero.
+
+    Returns:
+        A pair of ``(sample_by_gene_matrix, metrics_dataframe)``.
+
+    Raises:
+        FileNotFoundError: If the input directory, PageRank matrix, or all
+            clustering metrics files are missing.
+    """
     matrix_path = INPUT_DIR / "aggregated_pagerank_matrix.csv"
     master_metrics_path = INPUT_DIR / "ALL_clustering_metrics.csv"
 
@@ -114,12 +153,39 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def make_distance_matrix(X: np.ndarray, metric: str) -> np.ndarray:
+    """Compute the square pairwise distance matrix for a supported metric.
+
+    Args:
+        X: Numeric samples-by-features array.
+        metric: One of ``euclidean``, ``cosine``, or ``correlation``.
+
+    Returns:
+        A square distance matrix suitable for ``silhouette_score`` with
+        ``metric="precomputed"``.
+
+    Raises:
+        ValueError: If ``metric`` is not supported.
+    """
     if metric in {"euclidean", "cosine", "correlation"}:
         return squareform(pdist(X, metric=metric))
     raise ValueError(f"Unsupported distance metric: {metric}")
 
 
 def find_assignment_file(algorithm: str, distance: str, k: int | None) -> Path | None:
+    """Locate the saved assignment CSV for a clustering configuration.
+
+    Louvain returns the first matching assignment file from its output folder.
+    Hierarchical and K-means assignments are resolved from their expected
+    output paths. K-means always uses its Euclidean output directory.
+
+    Args:
+        algorithm: ``hierarchical``, ``kmeans``, or ``louvain``.
+        distance: Distance name used by the configuration.
+        k: Requested cluster count, or ``None`` for Louvain.
+
+    Returns:
+        Assignment file path if found, otherwise ``None``.
+    """
     if algorithm == "louvain":
         candidates = sorted(
             INPUT_DIR.glob("all_samples/louvain/*_louvain_assignments.csv")
@@ -155,6 +221,21 @@ def find_assignment_file(algorithm: str, distance: str, k: int | None) -> Path |
 
 
 def load_assignments(path: Path) -> pd.DataFrame:
+    """Load sample IDs and integer cluster labels from an assignment CSV.
+
+    Invalid cluster values are dropped. Duplicate sample IDs keep their first
+    occurrence.
+
+    Args:
+        path: Assignment CSV containing ``sample_id`` and ``cluster`` columns.
+
+    Returns:
+        DataFrame with the two required columns and unique sample IDs.
+
+    Raises:
+        FileNotFoundError: If the file cannot be read.
+        ValueError: If a required column is missing.
+    """
     df = read_csv_safe(path)
     if df is None:
         raise FileNotFoundError(path)
@@ -178,7 +259,16 @@ def load_assignments(path: Path) -> pd.DataFrame:
 
 
 def plot_single_curve(df_subset: pd.DataFrame, title: str, output_path: Path) -> None:
-    """Plot silhouette score vs k for one algorithm/distance combination."""
+    """Plot silhouette score by ``k`` for one algorithm/distance combination.
+
+    The highest-scoring point is highlighted. The figure is saved according to
+    the module-level format settings and then closed.
+
+    Args:
+        df_subset: Rows containing ``k`` and ``silhouette`` columns.
+        title: Figure title.
+        output_path: Base output path; the configured suffix is applied.
+    """
     fig, ax = plt.subplots(figsize=(7, 5))
 
     ax.plot(
@@ -222,7 +312,19 @@ def plot_combined_curves(
     louvain_k: int | None,
     output_path: Path,
 ) -> None:
-    """Plot all algorithms and distance metrics in a single comparison plot."""
+    """Plot all available method curves and an optional Louvain reference.
+
+    Fixed-k results are drawn as lines grouped by algorithm and distance.
+    Louvain is shown as a horizontal reference because it does not take a
+    requested ``k``; its detected number of clusters appears in the legend.
+
+    Args:
+        results_df: Table containing algorithm, distance, ``k``, and
+            silhouette columns.
+        louvain_score: Louvain silhouette score, or ``None`` if unavailable.
+        louvain_k: Number of communities detected by Louvain, if available.
+        output_path: Base output path; the configured suffix is applied.
+    """
     fig, ax = plt.subplots(figsize=(9, 6))
 
     color_map = {
@@ -279,6 +381,13 @@ def plot_combined_curves(
 
 
 def run_silhouette_analysis() -> None:
+    """Score saved assignments against the configured matrix and write plots.
+
+    The matrix and assignment file locations are controlled by ``INPUT_DIR``;
+    output figures and the summary CSV are written under ``OUTPUT_DIR``.
+    Silhouette scores are recomputed from the matrix using each method's
+    distance metric rather than read from the clustering metrics table.
+    """
     configure_plotting()
     make_dir(OUTPUT_DIR)
 

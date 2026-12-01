@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Compute single-layer PageRank for each sample on a pathway network.
+
+The input molecular CSV is expected to have genes as rows and samples as
+columns. For each sample, pathway-node values are derived from the molecular
+values of their component genes, edge weights are computed as source value
+times target value, and a PageRank CSV is written to the output directory.
+"""
 
 import argparse
 import logging
@@ -10,7 +17,7 @@ import pandas as pd
 
 
 def setup_logger() -> logging.Logger:
-    """Create and configure the application logger."""
+    """Configure console logging and return this module's logger."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(levelname)s: %(message)s",
@@ -22,10 +29,20 @@ def load_molecular_matrix(
     input_path: Path,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """
-    Load a gene x sample molecular matrix.
+    """Load a numeric molecular matrix with genes as rows and samples as columns.
 
-    Rows are genes and columns are samples.
+    The first CSV column is used as the gene index. All remaining values must
+    be convertible to floating-point numbers.
+
+    Args:
+        input_path: CSV file containing the molecular measurements.
+        logger: Logger used to report loading progress and matrix dimensions.
+
+    Returns:
+        Floating-point DataFrame indexed by gene and columned by sample.
+
+    Raises:
+        ValueError: If the input matrix is empty or contains non-numeric data.
     """
     logger.info("Loading molecular matrix...")
 
@@ -50,7 +67,20 @@ def load_pathway_network(
     pathway_path: Path,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """Load and validate the pathway interaction network."""
+    """Load a directed pathway edge list with ``from`` and ``to`` columns.
+
+    Blank endpoints and rows with missing endpoints are discarded.
+
+    Args:
+        pathway_path: CSV file containing pathway interactions.
+        logger: Logger used to report loading progress.
+
+    Returns:
+        DataFrame with cleaned string-valued ``from`` and ``to`` columns.
+
+    Raises:
+        ValueError: If required columns are absent or no valid edges remain.
+    """
     logger.info("Loading pathway network...")
 
     pathway = pd.read_csv(pathway_path)
@@ -88,12 +118,16 @@ def load_pathway_network(
 def extract_pathway_nodes(
     pathway: pd.DataFrame,
 ) -> list[str]:
-    """
-    Extract unique pathway nodes.
+    """Return sorted unique node names appearing at either edge endpoint.
 
-    Complex nodes such as 'CASP9,APPL1' are treated as single
-    pathway nodes at the network level but their molecular value
-    is calculated from their component genes.
+    A complex name such as ``CASP9,APPL1`` remains one network node. Its
+    component genes are used later when assigning the node's molecular value.
+
+    Args:
+        pathway: Edge list with ``from`` and ``to`` columns.
+
+    Returns:
+        Sorted list of distinct endpoint names.
     """
     nodes = set(pathway["from"])
     nodes.update(pathway["to"])
@@ -102,7 +136,16 @@ def extract_pathway_nodes(
 
 
 def get_component_genes(node_name: str) -> list[str]:
-    """Return component genes for a pathway node."""
+    """Split a pathway node name into its comma-separated component genes.
+
+    Empty components and surrounding whitespace are removed.
+
+    Args:
+        node_name: Simple gene name or comma-separated complex name.
+
+    Returns:
+        Component gene names in their original order.
+    """
     return [
         gene.strip()
         for gene in node_name.split(",")
@@ -114,12 +157,18 @@ def aggregate_complex_value(
     node_name: str,
     sample_values: pd.Series,
 ) -> float:
-    """
-    Calculate the molecular value of a pathway node.
+    """Calculate one pathway node's value for a sample.
 
-    For simple genes, the gene value is used directly.
-    For complex nodes containing multiple genes, the mean of
-    available component-gene values is used.
+    A simple node uses its gene value directly. For a complex node, available
+    component-gene values are averaged. Missing genes and missing values are
+    ignored; if no component has a value, zero is returned.
+
+    Args:
+        node_name: Simple gene name or comma-separated complex name.
+        sample_values: Molecular values for one sample, indexed by gene name.
+
+    Returns:
+        The node's floating-point molecular value for the sample.
     """
     component_genes = get_component_genes(node_name)
 
@@ -143,9 +192,24 @@ def prepare_pathway_matrix(
     pathway: pd.DataFrame,
     logger: logging.Logger,
 ) -> pd.DataFrame:
-    """
-    Restrict the molecular matrix to genes relevant to the pathway
-    and impute missing values using gene-wise medians.
+    """Keep pathway component genes and impute missing values per gene.
+
+    Only genes used by pathway nodes are retained. Missing measurements are
+    replaced by that gene's median across samples. The function rejects an
+    empty gene intersection, a gene with all values missing, or remaining
+    non-finite values.
+
+    Args:
+        matrix: Gene-by-sample molecular matrix.
+        pathway: Pathway edge list with ``from`` and ``to`` node names.
+        logger: Logger used to report gene coverage and missing-value counts.
+
+    Returns:
+        Numeric pathway-restricted matrix indexed by gene.
+
+    Raises:
+        ValueError: If no pathway genes are available or the cleaned matrix
+            contains values that cannot be used for PageRank.
     """
     pathway_nodes = extract_pathway_nodes(pathway)
 
@@ -220,14 +284,19 @@ def build_weighted_network(
     pathway: pd.DataFrame,
     sample_values: pd.Series,
 ) -> nx.DiGraph:
-    """
-    Build a weighted directed pathway network for one sample.
+    """Build the sample-specific directed pathway graph with weighted edges.
 
-    Edge weight:
-        w_ij = x_i * x_j
+    Each pathway endpoint is added as a node with its sample-specific value.
+    Every input edge receives the product of its source and target node values:
+    ``weight = source_value * target_value``.
 
-    where x_i and x_j are the molecular values of the source
-    and target pathway nodes.
+    Args:
+        pathway: Pathway edge list with ``from`` and ``to`` columns.
+        sample_values: Molecular values for one sample, indexed by gene.
+
+    Returns:
+        A directed NetworkX graph with node ``value`` and edge ``weight``
+        attributes.
     """
     graph = nx.DiGraph()
 
@@ -271,7 +340,21 @@ def compute_single_layer_pagerank(
     tol: float,
     max_iter: int,
 ) -> dict[str, float]:
-    """Compute weighted single-layer PageRank."""
+    """Calculate weighted PageRank scores for every node in a graph.
+
+    Args:
+        graph: Directed pathway graph whose edge weights are stored as
+            ``weight`` attributes.
+        alpha: PageRank damping factor.
+        tol: Convergence tolerance passed to NetworkX.
+        max_iter: Maximum number of PageRank iterations.
+
+    Returns:
+        Mapping from node name to its PageRank score.
+
+    Raises:
+        ValueError: If the graph has no nodes.
+    """
     if graph.number_of_nodes() == 0:
         raise ValueError("Cannot calculate PageRank on an empty graph.")
 
@@ -296,7 +379,22 @@ def process_sample(
     max_iter: int,
     logger: logging.Logger,
 ) -> None:
-    """Calculate and save PageRank for one sample."""
+    """Build one sample's graph, calculate PageRank, and save ranked scores.
+
+    The output is named ``<sample_id>_pagerank.csv`` and contains ``gene`` and
+    ``pagerank`` columns sorted by descending score.
+
+    Args:
+        sample_id: Sample column to process from ``pathway_matrix``.
+        pathway: Pathway edge list used to build the sample graph.
+        pathway_matrix: Gene-by-sample matrix after pathway filtering and
+            missing-value imputation.
+        output_dir: Directory receiving the result CSV.
+        alpha: PageRank damping factor.
+        tol: PageRank convergence tolerance.
+        max_iter: Maximum number of PageRank iterations.
+        logger: Logger used to report the output file path.
+    """
     sample_values = pathway_matrix[sample_id]
 
     graph = build_weighted_network(
@@ -338,7 +436,11 @@ def process_sample(
 
 
 def parse_arguments() -> argparse.Namespace:
-    """Parse command-line arguments."""
+    """Parse input paths, output location, and PageRank convergence settings.
+
+    Returns:
+        Namespace containing the parsed command-line options.
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Compute single-layer PageRank from a molecular "
@@ -392,7 +494,12 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Run the single-layer PageRank pipeline."""
+    """Validate options and run PageRank for every sample in the input matrix.
+
+    The workflow loads and cleans the molecular matrix and pathway network,
+    prepares pathway-relevant measurements, processes each sample, and checks
+    that one output CSV was produced per sample.
+    """
     args = parse_arguments()
 
     logger = setup_logger()

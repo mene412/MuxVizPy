@@ -22,18 +22,28 @@ from pathlib import Path
 # ---------------------------------------------------------------------
 
 PLOTS = [
+    ## BASELINE
     {
-        "base_dir": Path("output/string_net/clustering/baseline/RNA_k2-25"),
-        "clusterings": ["euclidean,hierarchical,2"],
+         "base_dir": Path("output/string_net/clustering/baseline_k2-25/RNA_k2-25/RNA_k2-25"),
+         "clusterings": ["cosine,hierarchical,6", "cosine, louvain, none"],
     },
     {
-        "base_dir": Path("output/string_net/clustering/baseline/DNA_k2-25"),
-        "clusterings": ["cosine,louvain"],
+        "base_dir": Path("output/string_net/clustering/baseline_k2-25/DNA_k2-25/DNA_k2-25"),
+        "clusterings": ["euclidean,hierarchical,4", "euclidean,kmeans,3"],
     },
-    # Add more result folders and selections as needed, for example:
+    ## PAGERANK
     # {
-    #     "base_dir": Path("output/string_net/clustering/pagerank/RNA_k2-25"),
-    #     "clusterings": ["euclidean,kmeans,5", "correlation,hierarchical,10"],
+    #     "base_dir": Path("output/string_net/clustering/pagerank_k2-25/RNA_k2-25"),
+    #     "clusterings": ["euclidean,hierarchical,3", "euclidean,kmeans,6"],
+    # },
+    # {
+    #     "base_dir": Path("output/string_net/clustering/pagerank_k2-25/DNA_k2-25"),
+    #     "clusterings": ["euclidean,hierarchical,2", "euclidean,hierarchical,3"],
+    # },
+    # ## MLN
+    # {
+    #     "base_dir": Path("output/string_net/clustering/MLN_pagerank_k2-25"),
+    #     "clusterings": ["euclidean,kmeans,6", "cosine,louvain,none"],
     # },
 ]
 

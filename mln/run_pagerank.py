@@ -1,3 +1,11 @@
+"""Compute multilayer PageRank for saved patient multiplex networks.
+
+Each patient folder is expected to contain a sparse supra-adjacency matrix and
+optionally a CSV mapping physical nodes to gene names. Scores are computed with
+MuxVizPy and written as one ``*_pagerank.csv`` file per successfully processed
+network.
+"""
+
 import argparse
 import logging
 from pathlib import Path
@@ -11,7 +19,7 @@ from MuxVizPy.versatility import compute_multipagerank_centrality
 
 
 def setup_logger() -> logging.Logger:
-    """Create and configure the application logger."""
+    """Configure console logging and return this module's logger."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(levelname)s: %(message)s",
@@ -28,31 +36,20 @@ def compute_multilayer_pagerank(
     max_iter: int = 10000,
     logger: Optional[logging.Logger] = None,
 ) -> np.ndarray:
-    """
-    Compute multilayer PageRank using MuxVizPy.
+    """Calculate multilayer PageRank centrality with MuxVizPy.
 
-    Parameters
-    ----------
-    supra_adj : sps.csr_matrix
-        Supra-adjacency matrix of shape (n_nodes * n_layers,
-        n_nodes * n_layers).
-    n_nodes : int
-        Number of physical nodes.
-    n_layers : int
-        Number of network layers.
-    alpha : float
-        PageRank damping/teleportation factor.
-    tol : float
-        Convergence tolerance.
-    max_iter : int
-        Maximum number of iterations.
-    logger : logging.Logger, optional
-        Logger instance.
+    Args:
+        supra_adj: CSR supra-adjacency matrix with shape
+            ``(n_nodes * n_layers, n_nodes * n_layers)``.
+        n_nodes: Number of physical nodes represented in each layer.
+        n_layers: Number of network layers.
+        alpha: PageRank damping/teleportation factor.
+        tol: Convergence tolerance.
+        max_iter: Maximum number of iterations.
+        logger: Optional logger used by MuxVizPy for progress messages.
 
-    Returns
-    -------
-    np.ndarray
-        PageRank centrality for each physical node.
+    Returns:
+        NumPy array of PageRank centrality values for the physical nodes.
     """
     return compute_multipagerank_centrality(
         adj=supra_adj,
@@ -73,21 +70,33 @@ def process_sample_network(
     max_iter: int = 10000,
     logger: Optional[logging.Logger] = None,
 ) -> Optional[pd.DataFrame]:
-    """
-    Load one multiplex network, compute multilayer PageRank,
-    and save the results.
+    """Compute and save PageRank for one patient's multiplex network.
 
-    The sample directory may have a name such as:
+    The folder name may include network-generation parameters, while the
+    contained files use a simpler patient identifier. The function searches
+    for the input files and derives the output filename from the supra-
+    adjacency file.
 
-        TCGA-3L-AA1B_Tumor_omega_0.5_agg_func_mean
+    The node-attribute file may identify nodes using ``node_name``, ``gene``,
+    or ``node``. If it is absent, the function assumes two layers and assigns
+    generic names (``Gene_0``, etc.) to the physical nodes.
 
-    while the files inside are named using the patient ID:
+    Args:
+        sample_dir: Directory containing a ``*_supra_adj.npz`` file and
+            optionally a ``*_node_attributes.csv`` file.
+        output_dir: Directory in which the PageRank CSV is written.
+        alpha: PageRank damping/teleportation factor.
+        tol: Convergence tolerance.
+        max_iter: Maximum number of PageRank iterations.
+        logger: Optional logger for progress and warnings.
 
-        TCGA-3L-AA1B_Tumor_supra_adj.npz
-        TCGA-3L-AA1B_Tumor_node_attributes.csv
+    Returns:
+        DataFrame with ``gene`` and ``multilayer_pagerank`` columns, sorted by
+        descending score; returns ``None`` if no supra-adjacency file exists.
 
-    Therefore, the function searches for the files rather than
-    constructing their names from the directory name.
+    Raises:
+        ValueError: If the supra-adjacency matrix, node metadata, or returned
+            PageRank scores are inconsistent or invalid.
     """
     sample_name = sample_dir.name
 
@@ -308,7 +317,11 @@ def process_sample_network(
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments."""
+    """Parse input/output paths and multilayer PageRank settings.
+
+    Returns:
+        Namespace containing the parsed command-line options.
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Compute multilayer PageRank for multiplex "
@@ -369,7 +382,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    """Run multilayer PageRank for all patient networks."""
+    """Validate settings and process every patient multiplex-network folder.
+
+    Each folder is handled independently so its failure can be logged while
+    later folders continue processing. After the loop, the command raises a
+    ``RuntimeError`` if any folder failed or was skipped, or if the output-file
+    count does not match the number of input folders.
+    """
     args = parse_args()
 
     logger = setup_logger()
