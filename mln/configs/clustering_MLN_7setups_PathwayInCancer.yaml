@@ -1,0 +1,38 @@
+# Fair CMS comparison across RPPA, RNA, and DNA methylation using
+# PathwayInCancer.csv as the shared network topology.
+# Run from the repository root:
+# python mln/run_omics_comparison.py --config mln/configs/clustering_MLN_7setups_PathwayInCancer.yaml
+
+data:
+  layers:
+    RPPA: mln/data/RPPAscaled_TCGA_COAD.csv
+    RNA: mln/data/RNAscaled_TCGA_COAD.csv
+    DNA_methylation: mln/data/Methylationscaled_TCGA_COAD.csv
+  clinical_file: mln/data/Clinical_features.csv
+  pathway: mln/data/networks/PathwayInCancer.csv
+
+output_dir: output/pathway_in_cancer/TCGA_COAD_CMS_7setups
+
+network:
+  omega: 1.5
+  aggregation: median
+
+pagerank:
+  alpha: 0.90
+  tolerance: 1.0e-10
+  max_iterations: 5000
+
+clustering:
+  k_min: 2
+  k_max: 6
+  distances:
+    - euclidean
+    - cosine
+    - correlation
+  n_repeats_stability: 100
+  stability_fraction: 0.80
+  louvain_n_neighbors: 20
+  louvain_resolution: 0.5
+  louvain_metric: cosine
+  louvain_mutual: false
+  random_state: 42

@@ -297,8 +297,8 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=Path,
-        default=Path("mln/configs/clustering_MLN_7setups_STRING_net.yaml"),
-        help="YAML setup file (default: the seven-setup STRING configuration).",
+        required=True,
+        help="Path to the YAML setup file.",
     )
     args = parser.parse_args()
     run_comparison(args.config)

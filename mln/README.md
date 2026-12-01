@@ -195,12 +195,9 @@ Run the complete comparison from the repository root:
 
 ```bash
 python mln/run_omics_comparison.py \
-  --config mln/configs/clustering_MLN_7setups_STRING_net.yaml
+  --config mln/configs/clustering_MLN_7setups_PathwayInCancer.yaml
 ```
 
-The YAML config sets STRING as the shared pathway topology and contains the
-input paths and common network, PageRank, and clustering parameters. Mass
-Spectrometry is intentionally excluded; RPPA is the proteomics layer.
 To make summary plots from the seven per-setup metrics files after the run:
 
 ```bash
