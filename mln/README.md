@@ -69,8 +69,8 @@ Two-layer example:
 
 ```bash
 python mln/build_multiplex_networks.py \
-  --layer RNA=mln/data/RNAprof_logTPM_minmax.csv \
-  --layer DNA_methylation=mln/data/DNAmethyl_minmax.csv \
+  --layer RNA=mln/data/RNAscaled_TCGA_COAD.csv \
+  --layer DNA_methylation=mln/data/Methylationscaled_TCGA_COAD.csv \
   --pathway_path mln/data/networks/PathwayInCancer.csv \
   --omega 1.5 --agg_func median \
   --output_dir output/pathway_in_cancer/multiplex_networks
@@ -80,9 +80,9 @@ Three-layer example (RNA, DNA methylation, and RPPA):
 
 ```bash
 python mln/build_multiplex_networks.py \
-  --layer RNA=mln/data/RNAprof_logTPM_minmax.csv \
-  --layer DNA_methylation=mln/data/DNAmethyl_minmax.csv \
-  --layer RPPA=mln/data/new/RPPAscaled_TCGA_COAD.csv \
+  --layer RNA=mln/data/RNAscaled_TCGA_COAD.csv \
+  --layer DNA_methylation=mln/data/Methylationscaled_TCGA_COAD.csv \
+  --layer RPPA=mln/data/RPPAscaled_TCGA_COAD.csv \
   --pathway_path mln/data/networks/PathwayInCancer.csv \
   --omega 1.5 --agg_func median \
   --output_dir output/pathway_in_cancer/multiplex_networks_3layer
@@ -95,8 +95,8 @@ RNA/DNA-specific version and can be run directly with:
 
 ```bash
 python mln/build_multiplex_networks_RNA_DNA.py \
-  --rna_path mln/data/RNAprof_logTPM_minmax.csv \
-  --methyl_path mln/data/DNAmethyl_minmax.csv \
+  --rna_path mln/data/RNAscaled_TCGA_COAD.csv \
+  --methyl_path mln/data/Methylationscaled_TCGA_COAD.csv \
   --pathway_path mln/data/networks/PathwayInCancer.csv \
   --omega 1.5 --agg_func median \
   --output_dir output/pathway_in_cancer/multiplex_networks
@@ -118,7 +118,7 @@ single-layer script instead:
 
 ```bash
 python mln/run_pagerank_single.py \
-  --input-path mln/data/RNAprof_logTPM_minmax.csv \
+  --input-path mln/data/RNAscaled_TCGA_COAD.csv \
   --pathway-path mln/data/networks/PathwayInCancer.csv \
   --output-dir output/pathway_in_cancer/pagerank/RNA
 ```
@@ -129,7 +129,7 @@ Cluster directly on an original gene-by-sample matrix:
 
 ```bash
 python mln/run_clustering.py \
-  --input-path mln/data/RNAprof_logTPM_minmax.csv \
+  --input-path mln/data/RNAscaled_TCGA_COAD.csv \
   --input-type original \
   --output-dir output/pathway_in_cancer/clustering/RNA_original \
   --clinical-file mln/data/Clinical_features.csv
@@ -151,8 +151,8 @@ To prepare pathway-node matrices before clustering an original matrix, run:
 ```bash
 python mln/prepare_pathway_matrices.py \
   --pathway-path mln/data/networks/PathwayInCancer.csv \
-  --dna-path mln/data/DNAmethyl_minmax.csv \
-  --rna-path mln/data/RNAprof_logTPM_minmax.csv \
+  --dna-path mln/data/Methylationscaled_TCGA_COAD.csv \
+  --rna-path mln/data/RNAscaled_TCGA_COAD.csv \
   --output-dir output/pathway_in_cancer/processed
 ```
 
@@ -171,6 +171,40 @@ Skip stages or run clustering alone with:
 ```bash
 python mln/run_pipeline.py --config mln/configs/clustering_MLN_pagerank.yaml --skip-network --skip-pagerank
 python mln/run_pipeline.py --config mln/configs/clustering_RNA_original.yaml --only-clustering
+```
+
+### Compare all seven omics setups fairly
+
+To compare the contribution of each omics layer and their integration, use
+`run_omics_comparison.py`. It first normalizes TCGA sample IDs, then restricts
+**every setup to the same samples shared by RPPA, RNA, and DNA methylation that
+also have a Tumor group and a CMS label**. It saves the filtered matrices and
+cohort label table under `shared_cohort/`, then runs:
+
+1. Single-layer: RPPA, RNA, and DNA methylation.
+2. Pairwise: RPPA + RNA, RPPA + DNA methylation, and RNA + DNA methylation.
+3. Three-layer: RPPA + RNA + DNA methylation.
+
+With the currently supplied CSVs, the shared CMS cohort contains **224 tumor
+samples** (CMS1: 43, CMS2: 54, CMS3: 37, CMS4: 90). The script recomputes this
+intersection from the files at runtime, so it will adapt if the inputs change.
+It also combines all seven clustering metric tables into
+`seven_setups_metrics.csv` under the configured output directory.
+
+Run the complete comparison from the repository root:
+
+```bash
+python mln/run_omics_comparison.py \
+  --config mln/configs/clustering_MLN_7setups_STRING_net.yaml
+```
+
+The YAML config sets STRING as the shared pathway topology and contains the
+input paths and common network, PageRank, and clustering parameters. Mass
+Spectrometry is intentionally excluded; RPPA is the proteomics layer.
+To make summary plots from the seven per-setup metrics files after the run:
+
+```bash
+python mln/plot_metrics.py output/string_net/TCGA_COAD_CMS_7setups
 ```
 
 ### Plot and inspect results

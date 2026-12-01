@@ -270,9 +270,10 @@ def merge_clinical_metadata(
 ) -> pd.DataFrame:
     """Load selected clinical columns and align rows to the requested samples.
 
-    The sample key is ``participant_tissue``. Duplicate keys keep their first
-    row. If the file or sample-key column is unavailable, an empty metadata
-    frame indexed by the requested sample IDs is returned.
+    The sample key is ``participant_tissue``. TCGA sample IDs are matched after
+    normalizing dots and hyphens, and duplicate normalized keys keep their
+    first row. If the file or sample-key column is unavailable, an empty
+    metadata frame indexed by the requested sample IDs is returned.
 
     Args:
         sample_ids: Sample identifiers to preserve and align in the result.
@@ -283,6 +284,9 @@ def merge_clinical_metadata(
         Metadata indexed in the same order as ``sample_ids``.
     """
     sample_ids = sample_ids.astype(str)
+    lookup_sample_ids = sample_ids.str.strip().str.replace(
+        ".", "-", regex=False
+    )
 
     metadata = pd.DataFrame(
         index=sample_ids
@@ -337,6 +341,8 @@ def merge_clinical_metadata(
     clinical["_sample_id"] = (
         clinical["participant_tissue"]
         .astype(str)
+        .str.strip()
+        .str.replace(".", "-", regex=False)
     )
 
     duplicate_ids = (
@@ -360,7 +366,7 @@ def merge_clinical_metadata(
     )
 
     metadata = clinical.reindex(
-        sample_ids
+        lookup_sample_ids
     )
 
     metadata.index = sample_ids

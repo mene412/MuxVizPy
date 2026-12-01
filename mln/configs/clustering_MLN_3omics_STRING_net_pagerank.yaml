@@ -1,0 +1,45 @@
+# Three-omics TCGA-COAD workflow using STRING_net as the shared topology.
+# Run from the repository root with:
+# python mln/run_pipeline.py --config mln/configs/clustering_MLN_3omics_STRING_net_pagerank.yaml
+
+steps:
+  build_network: true
+  pagerank: true
+  clustering: true
+
+data:
+  layers:
+    RPPA: mln/data/RPPAscaled_TCGA_COAD.csv
+    RNA: mln/data/RNAscaled_TCGA_COAD.csv
+    DNA_methylation: mln/data/Methylationscaled_TCGA_COAD.csv
+  pathway: mln/data/networks/STRING_net.csv
+
+network:
+  omega: 1.5
+  aggregation: median
+  output_dir: output/string_net/TCGA_COAD_3omics/multiplex_networks
+
+pagerank:
+  alpha: 0.90
+  tolerance: 1.0e-10
+  max_iterations: 5000
+  output_dir: output/string_net/TCGA_COAD_3omics/pagerank
+
+clustering:
+  input_path: output/string_net/TCGA_COAD_3omics/pagerank
+  input_type: pagerank
+  output_dir: output/string_net/TCGA_COAD_3omics/clustering
+  clinical_file: mln/data/Clinical_features.csv
+  k_min: 2
+  k_max: 6
+  distances:
+    - euclidean
+    - cosine
+    - correlation
+  n_repeats_stability: 100
+  stability_fraction: 0.80
+  louvain_n_neighbors: 20
+  louvain_resolution: 0.5
+  louvain_metric: cosine
+  louvain_mutual: false
+  random_state: 42

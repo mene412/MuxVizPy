@@ -1,0 +1,40 @@
+# Fair CMS comparison across RPPA, RNA, and DNA methylation.
+# Run from the repository root:
+# python mln/run_omics_comparison.py --config mln/configs/clustering_MLN_7setups_STRING_net.yaml
+#
+# The runner restricts every setup to the intersection of all three omics and
+# clinical tumor samples with CMS labels before running any PageRank analysis.
+
+data:
+  layers:
+    RPPA: mln/data/RPPAscaled_TCGA_COAD.csv
+    RNA: mln/data/RNAscaled_TCGA_COAD.csv
+    DNA_methylation: mln/data/Methylationscaled_TCGA_COAD.csv
+  clinical_file: mln/data/Clinical_features.csv
+  pathway: mln/data/networks/STRING_net.csv
+
+output_dir: output/string_net/TCGA_COAD_CMS_7setups
+
+network:
+  omega: 1.5
+  aggregation: median
+
+pagerank:
+  alpha: 0.90
+  tolerance: 1.0e-10
+  max_iterations: 5000
+
+clustering:
+  k_min: 2
+  k_max: 6
+  distances:
+    - euclidean
+    - cosine
+    - correlation
+  n_repeats_stability: 100
+  stability_fraction: 0.80
+  louvain_n_neighbors: 20
+  louvain_resolution: 0.5
+  louvain_metric: cosine
+  louvain_mutual: false
+  random_state: 42

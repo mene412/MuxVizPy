@@ -2,8 +2,8 @@
 
 This wrapper reads YAML settings and launches each stage as a separate Python
 process. The command-line skip flags override the corresponding YAML step
-settings. Its network-building command currently passes the legacy RNA and
-DNA methylation inputs to ``build_multiplex_networks.py``.
+settings. Network layers can be supplied through ``data.layers`` or through
+the legacy RNA and DNA methylation settings.
 """
 
 import argparse
@@ -98,13 +98,24 @@ def main():
         build_command = [
             sys.executable,
             "mln/build_multiplex_networks.py",
-            "--rna_path", str(data["rna"]),
-            "--methyl_path", str(data["methylation"]),
+        ]
+        configured_layers = data.get("layers")
+        if configured_layers:
+            for layer_name, layer_path in configured_layers.items():
+                build_command.extend(
+                    ["--layer", f"{layer_name}={layer_path}"]
+                )
+        else:
+            build_command.extend([
+                "--rna_path", str(data["rna"]),
+                "--methyl_path", str(data["methylation"]),
+            ])
+        build_command.extend([
             "--pathway_path", str(data["pathway"]),
             "--omega", str(network["omega"]),
             "--agg_func", str(network["aggregation"]),
             "--output_dir", str(network["output_dir"]),
-        ]
+        ])
         subprocess.run(build_command, check=True)
     else:
         print("\n[Skipping multiplex network construction]")
