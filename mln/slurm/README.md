@@ -66,6 +66,25 @@ network and PageRank files already exist, run clustering only:
 sbatch mln/slurm/run_string_clustering.sbatch
 ```
 
+## Seven-setup omics comparison with KEGG or SIGNOR
+
+Each job runs the complete RPPA/RNA/DNA comparison pipeline: multiplex
+network construction, multilayer PageRank, and all seven clustering setups.
+The KEGG edge list is used directly. SIGNOR uses the converted
+`Signor_from_to.csv`; regenerate it first if `Signor.csv` has changed:
+
+```bash
+python mln/convert_signor.py
+sbatch mln/slurm/run_omics_comparison_kegg_global.sbatch
+sbatch mln/slurm/run_omics_comparison_signor.sbatch
+```
+
+The corresponding configurations are
+`mln/configs/clustering_MLN_7setups_KEGG_global.yaml` and
+`mln/configs/clustering_MLN_7setups_Signor.yaml`. Results are written to
+`output/kegg_global/TCGA_COAD_CMS_7setups/` and
+`output/signor/TCGA_COAD_CMS_7setups/`, respectively.
+
 ## Monitor jobs
 
 SLURM writes log files in the directory where you submit the job. Check job
