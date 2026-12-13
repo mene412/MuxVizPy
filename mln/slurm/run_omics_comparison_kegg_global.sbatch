@@ -3,7 +3,7 @@
 #SBATCH --partition allgroups
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 1
-#SBATCH --time 8:00:00
+#SBATCH --time 6:00:00
 #SBATCH --mem 16G
 #SBATCH --output 3omics-kegg-%j.out
 #SBATCH --error 3omics-kegg-%j.err
